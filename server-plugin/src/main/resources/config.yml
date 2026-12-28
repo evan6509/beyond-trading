@@ -1,0 +1,9 @@
+# Restart after editing. No connections or interaction changes until enabled.
+enabled: false
+# auto checks LM Studio then vLLM on the first request. Set lm-studio or vllm
+# to pin one backend. Only HTTP on 127.0.0.1:1234 or 127.0.0.1:8000 is used.
+backend: auto
+# Empty selects the first advertised model. A nonempty ID must be advertised.
+model: ''
+# Optional custom bearer token. Requires a pinned backend.
+api-key: ''

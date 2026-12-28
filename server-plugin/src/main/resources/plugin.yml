@@ -1,0 +1,26 @@
+name: BeyondTrading
+version: '${version}'
+main: com.beyondtrading.server.BeyondTradingPlugin
+api-version: '26.2'
+folia-supported: true
+commands:
+  beyondtrading:
+    aliases: [bt]
+    description: Opt in and talk to a nearby villager
+    usage: /bt on|off|say <message>|bye|forget|inspect|decide|action <gesture>|summon
+    permission: beyondtrading.use
+  ask:
+    description: Send an explicit question to the server's local model
+    usage: /ask <question>
+    permission: beyondtrading.use
+  model:
+    description: Inspect or select the local model for this server
+    usage: /model [refresh|<id>]
+    permission: beyondtrading.admin
+permissions:
+  beyondtrading.use:
+    description: Opt in to local chat and villager interactions
+    default: true
+  beyondtrading.admin:
+    description: Select the model, summon a villager or trigger a gesture
+    default: op
