@@ -2,16 +2,14 @@
 
 NPCs that feel alive — with personalities, memories, conversations, and local LLM-powered decision-making, all inside Minecraft 26.2.
 
-This development branch targets Minecraft **26.2**. No GitHub Releases are
-currently published; obtain the mod by building this checkout locally. There
-is no checked-in CI artifact or release workflow. The broader `>=26.2`
-metadata predicate does not establish support for other Minecraft versions.
+This Fabric build targets **Minecraft 26.2** with **Java 25**. The loader
+rejects other Minecraft versions because entity and command APIs differ.
 
 ## What it does
 
 - AI NPCs are actual Minecraft Villager entities with persistent identities that remember interactions and act on them
 - Vanilla clients are supported: the server presents agents as ordinary `minecraft:villager` entities, so clients do not need Beyond Trading installed
-- Naturally spawned villagers are adopted automatically; existing inventory, trades, vanilla profession, age, gossip, and home/job-site positions are carried into the agent
+- The server creates agents through the vanilla villager factory and breeding path. Minecraft loads the original UUID, profession, inventory, offers, passengers, effects and Brain memories and continues managing trade progression and restocking
 - Right-click to talk; NPC responds via a local LLM (vLLM or LM Studio)
 - NPC asks the local LLM to choose bounded actions (go home, work, wander, socialize, follow, etc.) based on personality and situation
 - Memories persist per world as Markdown files
@@ -19,7 +17,7 @@ metadata predicate does not establish support for other Minecraft versions.
 - Nearby villagers share a live village situation: workforce, food/material pressure, danger, tired residents, and nearby players
 - `COORDINATE` lets agents meet, share role-relevant supplies, exchange local knowledge, and form two-way relationships
 - Profession work implements farming, trading, repair, bookmaking, and gathering dropped items, subject to nearby resources and interaction requirements
-- Designed for local LLM backends; no hosted service is required. Keep the configured endpoint local for this setup
+- Inference uses loopback addresses only. HTTP proxies and redirects are disabled
 
 ### Local model context
 
@@ -37,11 +35,36 @@ The generated config uses `reasoningEffort: "none"` by default for fast,
 reliable structured actions. Set it to `on` for Qwen-style thinking models
 (or `off` to send `none` to the backend), or use `minimal`, `low`, `medium`,
 `high`, or `xhigh` when the selected backend supports those OpenAI-style
-efforts. The mod tries the model's configured reasoning value first, then a
-compatible fallback for `on`, and finally retries with the optional reasoning
-field omitted if requests fail. Empty-content responses also have retries with
-`reasoning_effort: "none"`. Backend behavior determines whether thinking is
-disabled. Thinking requests may be substantially slower.
+efforts. Rejected options can trigger a compatibility retry. A thinking
+model that returns empty content can retry with reasoning disabled. One
+timeout covers the queue, all attempts and the complete response body.
+Timeouts and server errors end the request. Two workers share one client,
+with at most one autonomous completion at a time. When the queue fills,
+villagers use their local fallback routines.
+
+## Trading and village supplies
+
+Sneak and right-click for ordinary vanilla trades. Speaking to a villager or
+asking it to work never authorizes a payment. For an additional service,
+close the conversation with `bye`, close any trading screen, stand within
+four blocks and request exactly one service. Use the current visible villager name
+(including spaces) or UUID. For example, `/beyondtrading service bread Bram`
+buys two bread from Bram for one emerald. The villager must have the goods.
+If a name is ambiguous or an inventory cannot accept the result, the
+transaction is declined.
+
+Villagers can share supplies through an unlocked vanilla barrel named
+`Village Pantry` within four blocks. Private containers and barrels with
+pending loot are excluded. Farmers can deposit crops and seeds. Villagers
+can take food and supplies relevant to their roles. Both farming and ground-item collection respect
+`mobGriefing`. Custom gathering takes only useful supplies and skips player
+drops marked by the mod, including merged stacks. Old unmarked drops from
+before installation may have no owner information.
+
+New professional villagers summoned by command start with one trade XP so
+they keep their chosen career without a workstation. Natural villagers can
+still change jobs. Agents approach only their own claimed beds and leave
+sleep and wake-up to Minecraft.
 
 ## Quick start
 
@@ -94,10 +117,11 @@ world. Remote players do not need Beyond Trading installed.
 
 The `-x copyToServer` flag skips the build finalizer that otherwise copies the
 jar to the machine-specific `serverModsDir` in `gradle.properties`.
-`./gradlew test` runs the JUnit simulation contract tests without starting a
-Minecraft server. Those tests cover parsing, bounded state, prompt budgets,
-and memory persistence; they do not establish multiplayer gameplay behavior.
-On 2026-10-24, `./gradlew --no-daemon --max-workers=1 --console=plain build -x copyToServer` passed and produced `build/libs/beyond-trading-0.1.0.jar`; all 20 JUnit tests passed. This verifies compilation, packaging, and simulation contracts, not LLM-backed or connected-client gameplay. The `copyToServer` finalizer was skipped; no server copy or deployment occurred.
+The build runs JUnit fixtures for inventory conservation, persistence,
+private sessions, model deadlines, permissions and autonomous decisions.
+A separate `mixinTest` task applies all five mixins via Fabric Loader in an
+isolated JVM. These checks use disposable data and simulated responses.
+Use the manual checklist above to assess multiplayer gameplay.
 
 ## Configuration and saved data
 
@@ -107,23 +131,42 @@ and `reasoningEffort`. Defaults use `http://localhost:8000/v1`, model
 `Qwen/Qwen2.5-9B-Instruct`, a 120,000 ms timeout, and reasoning `none`.
 Set the model to an identifier actually served by your local backend.
 The mod probes the configured endpoint, then local ports 1234 and 8000 via
-`/v1/models`; requests use `/v1/chat/completions`. If the configured model is
-absent from the detected list, requests use the first sorted available model.
+`/v1/models`; requests use `/v1/chat/completions`. Discovery prefers an endpoint
+offering the configured model. If none advertises it, requests use the first
+sorted model from the first available catalog.
 Edit the file while stopped and restart to load changes; the model commands
-below save their changes immediately.
+below save their changes immediately. An unreadable configuration disables
+inference and configuration writes until the file is repaired and the
+server restarted.
 
-Per-world memories live in `beyondtrading/memories/<uuid>.md`; identity, needs,
-goals, relationships, and action outcomes live in
-`beyondtrading/npcdata/<uuid>.json` under the world directory.
+Back up the world and its `beyondtrading` directory together. Memories are
+stored in `beyondtrading/memories/<uuid>.md`. Identity, needs, goals,
+relationships, location anchors and action outcomes are stored in
+`beyondtrading/npcdata/<uuid>.json`. Records are saved periodically and on
+unload. If a record cannot be read, its original bytes are preserved and
+writes to that file are disabled for that instance. Restore or repair it
+while the server is stopped.
+
+Conversations expire after two minutes of inactivity or when a participant
+leaves the dimension or moves over 15 blocks away. Watch for the message
+that public chat has resumed. Messages awaiting Minecraft's chat filter
+retain their original destination and are discarded if the session ends. Summaries of private dialogue are stored on
+disk and available to server administrators. Only the same player's UUID
+can bring a dialogue summary into a later prompt. Legacy dialogue without
+speaker IDs is excluded. Check the local backend's own logging settings.
 
 ## Commands
 
-`/beyondtrading` requires game-master command permission. The source does not
-add that permission requirement to `/ask` or `/model`, including model changes.
-Use an entity UUID or a selector resolving to one agent for `<entity>`.
+Players can use `/ask`, view `/model` and request services. Model changes,
+refresh and other `/beyondtrading` commands require game-master permission.
+For administrative commands, `<entity>` accepts a UUID or a selector
+resolving to one agent.
 
 | Command | Description |
 |---------|-------------|
+| `/beyondtrading service bread <villager>` | Pay one emerald for two bread from a merchant |
+| `/beyondtrading service book <villager>` | Ask a librarian to craft one book from three paper and one leather |
+| `/beyondtrading service repair <villager>` | Pay a blacksmith one iron ingot to restore up to 100 durability to the held item |
 | `/beyondtrading summon [<pos>] [<name>] [<profession>]` | Spawn an AI NPC (default: Thomas); position is three coordinates |
 | `/beyondtrading inspect <entity>` | Show NPC personality, goals, memories |
 | `/beyondtrading decide <entity>` | Request an immediate LLM decision |

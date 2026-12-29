@@ -16,9 +16,11 @@
       "com.beyondtrading.BeyondTradingClientMod"
     ]
   },
+  "mixins": ["beyondtrading.mixins.json"],
   "depends": {
     "fabricloader": ">=0.19.3",
-    "minecraft": ">=26.2",
+    "minecraft": "26.2",
+    "java": ">=25",
     "fabric-api": ">=0.153.0"
   }
 }

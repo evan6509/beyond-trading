@@ -1,5 +1,6 @@
 package com.beyondtrading.llm;
 
+import com.beyondtrading.npc.data.AgentText;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -10,6 +11,9 @@ public final class LLMResponseParser {
     private static final int MAX_ACTION_CHARS = 40;
     private static final int MAX_DIALOGUE_CHARS = 320;
     private static final int MAX_GOAL_CHARS = 180;
+
+    private static final java.util.regex.Pattern REASONING =
+        java.util.regex.Pattern.compile("(?i)<\\s*(/?)\\s*(think|analysis)\\b(\\s*>)?");
 
     private LLMResponseParser() {}
 
@@ -36,15 +40,28 @@ public final class LLMResponseParser {
     }
 
     private static String removeThinkingBlocks(String text) {
-        String result = text;
-        result = result.replaceAll("(?is)<think>.*?</think>", "");
-        result = result.replaceAll("(?is)<analysis>.*?</analysis>", "");
-        result = result.trim();
-        if (result.startsWith("```") && result.endsWith("```")) {
-            int firstLineEnd = result.indexOf('\n');
-            result = firstLineEnd >= 0
-                ? result.substring(firstLineEnd + 1, result.length() - 3).trim()
-                : result.substring(3, result.length() - 3).trim();
+        StringBuilder visible = new StringBuilder();
+        var tag = REASONING.matcher(text);
+        String open = null;
+        int start = 0;
+        while (tag.find()) {
+            if (tag.group(3) == null) return "";
+            if (tag.group(1).isEmpty()) {
+                if (open != null) return "";
+                visible.append(text, start, tag.start());
+                open = tag.group(2);
+            } else {
+                if (!tag.group(2).equalsIgnoreCase(open)) return "";
+                start = tag.end();
+                open = null;
+            }
+        }
+        if (open != null) return "";
+        String result = visible.append(text, start, text.length()).toString().trim();
+        if (result.contains("```")) {
+            if (result.length() < 6 || !result.startsWith("```") || !result.endsWith("```")) return "";
+            result = result.substring(3, result.length() - 3).trim();
+            if (result.contains("```")) return "";
         }
         return result;
     }
@@ -59,7 +76,8 @@ public final class LLMResponseParser {
         // mentioned in visible reasoning.
         int end = text.lastIndexOf('}');
         if (end < 0) return null;
-        for (int start = text.lastIndexOf('{', end); start >= 0; start = text.lastIndexOf('{', start - 1)) {
+        int attempts = 0;
+        for (int start = text.lastIndexOf('{', end); start >= 0 && ++attempts <= 16; start = text.lastIndexOf('{', start - 1)) {
             JsonObject candidate = tryObject(text.substring(start, end + 1));
             if (candidate != null) return candidate;
         }
@@ -87,8 +105,6 @@ public final class LLMResponseParser {
 
     private static String bounded(String value, int maxChars) {
         if (value == null) return null;
-        String compact = value.replaceAll("\\s+", " ").trim();
-        if (compact.length() <= maxChars) return compact;
-        return compact.substring(0, maxChars - 1).trim() + "…";
+        return AgentText.compact(value, maxChars);
     }
 }

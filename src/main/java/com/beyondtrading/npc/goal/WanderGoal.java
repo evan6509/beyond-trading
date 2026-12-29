@@ -37,6 +37,7 @@ public class WanderGoal extends NPCGoal {
         for (int i = 0; i < MAX_WAYPOINTS; i++) {
             int x = (int) npc.getX() + rand.nextInt(RADIUS * 2 + 1) - RADIUS;
             int z = (int) npc.getZ() + rand.nextInt(RADIUS * 2 + 1) - RADIUS;
+            if (!npc.level().hasChunkAt(new BlockPos(x, 0, z))) continue;
             int y = npc.level().getHeightmapPos(
                 net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING,
                 new BlockPos(x, 0, z)).getY();
@@ -74,6 +75,6 @@ public class WanderGoal extends NPCGoal {
 
     @Override
     public boolean isComplete(AINPCEntity npc) {
-        return currentWaypoint >= MAX_WAYPOINTS || ticksRemaining <= 0;
+        return currentWaypoint >= waypoints.size() || ticksRemaining <= 0;
     }
 }

@@ -1,13 +1,10 @@
 package com.beyondtrading.npc.goal;
 
 import com.beyondtrading.entity.AINPCEntity;
-import com.beyondtrading.npc.data.Profession;
+import com.beyondtrading.npc.schedule.VillageStorage;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.entity.item.ItemEntity;
-import net.minecraft.world.Container;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
 
 public class RestockGoal extends NPCGoal {
     private boolean arrived;
@@ -46,13 +43,12 @@ public class RestockGoal extends NPCGoal {
             }
         }
         if (arrived && !performed) {
-            boolean restocked = restockFromNearbyContainer(npc);
+            boolean restocked = restock(npc);
             if (!restocked) {
                 npc.setLastActionOutcome("checked for supplies; no accessible materials found");
-            } else if (npc.getNeeds().hungerIsCritical() && hasFood(npc)) {
-                // Let the brain's emergency policy consume the newly found
-                // food on the next server tick instead of making the hungry
-                // villager wait out the full restock duration.
+            } else if (npc.getNeeds().hungerIsCritical()
+                && npc.getInventory().hasAnyMatching(VillageStorage::isFood)) {
+                // Return control to the emergency policy as soon as food is available.
                 npc.setLastActionOutcome("restocked food; ready to eat");
                 ticksRemaining = 0;
             }
@@ -61,92 +57,20 @@ public class RestockGoal extends NPCGoal {
         ticksRemaining--;
     }
 
-    private boolean restockFromNearbyContainer(AINPCEntity npc) {
-        if (!(npc.level() instanceof ServerLevel level)) {
-            return false;
-        }
-        BlockPos center = npc.getWorkplacePos() != null
-            ? npc.getWorkplacePos() : npc.blockPosition();
-        // First seek materials that advance this profession; only then accept
-        // general supplies so a shortage does not fill the villager's limited
-        // inventory with irrelevant items.
-        for (int preferredPass = 0; preferredPass < 2; preferredPass++) {
-            for (int dx = -4; dx <= 4; dx++) {
-                for (int dy = -2; dy <= 2; dy++) {
-                    for (int dz = -4; dz <= 4; dz++) {
-                        if (!(level.getBlockEntity(center.offset(dx, dy, dz)) instanceof Container container)) {
-                            continue;
-                        }
-                            for (int slot = 0; slot < container.getContainerSize(); slot++) {
-                                ItemStack stack = container.getItem(slot);
-                            if (stack.isEmpty() || (preferredPass == 0 && !isProfessionMaterial(npc, stack))) {
-                                continue;
-                            }
-                            int amount = Math.min(16, stack.getCount());
-                            ItemStack transfer = stack.copy();
-                            transfer.setCount(amount);
-                            if (!npc.getInventory().canAddItem(transfer)) continue;
-                            ItemStack taken = container.removeItem(slot, amount);
-                            npc.getInventory().addItem(taken);
-                            npc.setLastActionOutcome("restocked " + taken.getHoverName().getString());
-                            npc.advanceLongTermGoal(1);
-                            int day = (int) (level.getOverworldClockTime() / 24000);
-                            npc.remember(day, "Restocked " + taken.getHoverName().getString(), 25);
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        // Villagers can also recover from a shortage when useful supplies are
-        // already on the ground. Keep this bounded to the workplace area and
-        // only pick up profession-relevant items or food.
-        for (ItemEntity item : level.getEntitiesOfClass(ItemEntity.class,
-                npc.getBoundingBox().inflate(8), entity -> entity.isAlive())) {
-            ItemStack stack = item.getItem();
-            if (!isProfessionMaterial(npc, stack)) continue;
-            int amount = Math.min(16, stack.getCount());
-            ItemStack transfer = stack.copy();
-            transfer.setCount(amount);
-            if (!npc.getInventory().canAddItem(transfer)) continue;
-            stack.shrink(amount);
-            if (stack.isEmpty()) item.discard();
-            npc.getInventory().addItem(transfer);
-            npc.setLastActionOutcome("picked up " + transfer.getHoverName().getString()
-                + " to restock");
-            npc.advanceLongTermGoal(1);
-            int day = (int) (level.getOverworldClockTime() / 24000);
-            npc.remember(day, "Picked up " + transfer.getHoverName().getString()
-                + " from the ground", 25);
-            return true;
-        }
-        return false;
-    }
+    private boolean restock(AINPCEntity npc) {
+        if (!(npc.level() instanceof ServerLevel level)) return false;
+        ItemStack supply = VillageStorage.restock(npc);
+        boolean fromGround = supply.isEmpty();
+        if (fromGround) supply = VillageStorage.gather(npc);
+        if (supply.isEmpty()) return false;
 
-    private boolean isProfessionMaterial(AINPCEntity npc, ItemStack stack) {
-        if (npc.getNeeds().hunger() < 35 && isFood(stack)) return true;
-        Profession profession = npc.getProfession();
-        return switch (profession) {
-            case FARMER -> stack.is(Items.WHEAT_SEEDS) || stack.is(Items.CARROT)
-                || stack.is(Items.POTATO) || stack.is(Items.BEETROOT);
-            case BLACKSMITH -> stack.is(Items.IRON_INGOT) || stack.is(Items.COAL);
-            case LIBRARIAN -> stack.is(Items.PAPER) || stack.is(Items.LEATHER)
-                || stack.is(Items.BOOK);
-            case MERCHANT -> stack.is(Items.BREAD) || stack.is(Items.WHEAT)
-                || stack.is(Items.EMERALD);
-            case EXPLORER -> stack.is(Items.COMPASS) || stack.is(Items.MAP)
-                || stack.is(Items.BREAD);
-            default -> true;
-        };
-    }
-
-    private boolean isFood(ItemStack stack) {
-        return stack.is(Items.BREAD) || stack.is(Items.CARROT) || stack.is(Items.POTATO)
-            || stack.is(Items.BEETROOT) || stack.is(Items.WHEAT);
-    }
-
-    private boolean hasFood(AINPCEntity npc) {
-        return npc.getInventory().getItems().stream().anyMatch(this::isFood);
+        String name = supply.getHoverName().getString();
+        String outcome = fromGround ? "picked up " + name + " to restock" : "restocked " + name;
+        npc.setLastActionOutcome(outcome);
+        npc.advanceLongTermGoal(1);
+        int day = (int) (level.getOverworldClockTime() / 24000);
+        npc.remember(day, fromGround ? "Picked up " + name + " from the ground" : "Restocked " + name, 25);
+        return true;
     }
 
     @Override

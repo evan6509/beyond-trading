@@ -32,7 +32,11 @@ public class SocializeGoal extends NPCGoal {
     @Override
     public void tick(AINPCEntity npc) {
         if (target != null) {
-            if (target.isAlive() && npc.distanceToSqr(target) > 4.0) {
+            if (!target.isAlive() || target.isRemoved() || target.level() != npc.level()) {
+                ticksRemaining = 0;
+                return;
+            }
+            if (npc.distanceToSqr(target) > 4.0) {
                 npc.getNavigation().moveTo(target, 0.6);
             } else if (target instanceof AINPCEntity other && !socialized) {
                 Relationship relation = npc.getRelationship(other.getUUID().toString());

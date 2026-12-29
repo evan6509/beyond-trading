@@ -11,6 +11,7 @@ io.github.*
 
 # Mod config (generated at runtime)
 config/
+!src/*/java/com/beyondtrading/config/
 
 # IDE
 .idea/

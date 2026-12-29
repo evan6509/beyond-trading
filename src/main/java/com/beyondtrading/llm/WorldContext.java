@@ -102,7 +102,9 @@ public class WorldContext {
         for (int dx = -6; dx <= 6; dx++) {
             for (int dy = -2; dy <= 2; dy++) {
                 for (int dz = -6; dz <= 6; dz++) {
-                    var state = level.getBlockState(center.offset(dx, dy, dz));
+                    var pos = center.offset(dx, dy, dz);
+                    if (!level.hasChunkAt(pos)) continue;
+                    var state = level.getBlockState(pos);
                     if (state.getBlock() instanceof CropBlock crop && crop.isMaxAge(state)) {
                         matureCrops++;
                     }
