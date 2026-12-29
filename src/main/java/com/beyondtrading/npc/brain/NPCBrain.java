@@ -21,7 +21,7 @@ import com.beyondtrading.npc.goal.WanderGoal;
 import com.beyondtrading.npc.goal.WorkGoal;
 import com.beyondtrading.npc.goal.GoalType;
 import com.beyondtrading.npc.schedule.VillageCoordinator;
-import net.minecraft.server.MinecraftServer;
+import com.beyondtrading.npc.schedule.VillageStorage;
 import net.minecraft.world.entity.monster.Monster;
 
 import java.util.List;
@@ -42,11 +42,15 @@ public class NPCBrain {
     private final AINPCEntity npc;
     private final LLMInterface llm;
     private final NPCBehaviorController behaviorController;
-    private final ProfessionBehavior professionBehavior;
 
     private NPCGoal currentGoal;
     private boolean paused;
-    private boolean requestInFlight;
+    private CompletableFuture<?> pendingDecision;
+    private int nextSleepAttempt;
+    private int nextFoodAttempt;
+    private boolean emergencyActive;
+    private boolean nearbyDanger;
+    private int nextDangerCheck;
     private int tickCounter;
     private int nextDecisionTick;
     private long decisionSequence;
@@ -56,12 +60,14 @@ public class NPCBrain {
     private long lastActionOutcomeMemoryGameTime = Long.MIN_VALUE;
 
     public NPCBrain(AINPCEntity npc) {
+        this(npc, new LLMInterface());
+    }
+
+    NPCBrain(AINPCEntity npc, LLMInterface llm) {
         this.npc = npc;
-        this.llm = new LLMInterface();
+        this.llm = llm;
         this.behaviorController = new NPCBehaviorController();
-        this.professionBehavior = ProfessionBehavior.forProfession(npc.getProfession());
         this.paused = false;
-        this.requestInFlight = false;
         this.tickCounter = 0;
         this.nextDecisionTick = 20 + Math.floorMod(npc.getUUID().hashCode(), DECISION_INTERVAL_TICKS);
         this.decisionSequence = 0;
@@ -73,6 +79,16 @@ public class NPCBrain {
         if (paused) return;
         tickCounter++;
 
+        if (npc.isSleeping()) {
+            cancelDecision();
+            if (currentGoal instanceof SleepGoal) {
+                currentGoal = null;
+                npc.setLastActionOutcome("settled into bed");
+            }
+            if (tickCounter % 20 == 0) npc.getNeeds().onSleepTick();
+            return; // Vanilla owns sleep and wake-up, including naturally claimed beds.
+        }
+        emergencyActive = false;
         if (enforceEmergencyPolicy()) return;
 
         if (currentGoal != null) {
@@ -97,7 +113,7 @@ public class NPCBrain {
             }
         }
 
-        if (!requestInFlight && tickCounter >= nextDecisionTick) {
+        if (!emergencyActive && pendingDecision == null && tickCounter >= nextDecisionTick) {
             requestDecision();
         }
     }
@@ -114,21 +130,26 @@ public class NPCBrain {
         // must be allowed to eat immediately instead of waiting for the next
         // 20-second LLM decision window. If food is unavailable, eat() starts
         // the bounded restock routine and the routine is allowed to finish.
-        if (hungerCritical) {
+        if (hungerCritical && (tickCounter >= nextFoodAttempt || hasFood(npc))) {
+            emergencyActive = true;
+            cancelDecision();
             if (currentGoal != null
-                && currentGoal.getType() == GoalType.RESTOCK_MATERIALS) {
+                && currentGoal.getType() == GoalType.RESTOCK_MATERIALS && !hasFood(npc)) {
                 return false;
             }
             interruptCurrentGoal();
             npc.setLastActionOutcome("emergency: hunger critical; seeking food");
             eat(npc);
+            nextFoodAttempt = tickCounter + 100;
             return true;
         }
 
         // Sleeping is only useful once Minecraft permits it. During the day,
         // keep the normal work/fallback policy in control rather than
         // repeatedly starting a sleep goal that cannot enter a bed.
-        if (energyCritical && night && npc.getHomePos() != null) {
+        if (energyCritical && night && npc.getHomePos() != null && tickCounter >= nextSleepAttempt) {
+            emergencyActive = true;
+            cancelDecision();
             if (currentGoal != null && currentGoal.getType() == GoalType.SLEEP) {
                 return false;
             }
@@ -138,10 +159,15 @@ public class NPCBrain {
             return true;
         }
 
-        boolean nearbyDanger = !level.getEntitiesOfClass(
-            Monster.class, npc.getBoundingBox().inflate(12), entity -> entity.isAlive()).isEmpty();
+        if (tickCounter >= nextDangerCheck) {
+            nextDangerCheck = tickCounter + 10;
+            nearbyDanger = !level.getEntitiesOfClass(
+                Monster.class, npc.getBoundingBox().inflate(12), entity -> entity.isAlive()).isEmpty();
+        }
         if (npc.getHomePos() == null) {
             if (!nearbyDanger) return false;
+            emergencyActive = true;
+            cancelDecision();
             if (currentGoal != null && currentGoal.getType() == GoalType.FLEE) return false;
             interruptCurrentGoal();
             npc.setLastActionOutcome("emergency: no home known; fleeing hostile danger");
@@ -155,6 +181,8 @@ public class NPCBrain {
             return false;
         }
 
+        emergencyActive = true;
+        cancelDecision();
         if (currentGoal != null && currentGoal.getType() == GoalType.GO_HOME) {
             // Let the bounded travel goal finish while the emergency policy
             // prevents new discretionary decisions.
@@ -181,24 +209,36 @@ public class NPCBrain {
     private void requestDecision() {
         if (!(npc.level() instanceof net.minecraft.server.level.ServerLevel level)) return;
 
-        requestInFlight = true;
         nextDecisionTick = tickCounter + DECISION_INTERVAL_TICKS;
         long requestId = ++decisionSequence;
-        MinecraftServer server = level.getServer();
-        List<Map<String, String>> messages = buildDecisionMessages();
+        var server = level.getServer();
+        var request = llm.chatAsync(buildDecisionMessages(), false);
+        pendingDecision = request;
+        request.whenComplete((response, error) -> server.execute(() -> {
+            if (requestId != decisionSequence) return;
+            pendingDecision = null;
+            if (npc.level() != level || !available() || paused) return;
+            finishDecision(error == null ? response.orElse(null) : null);
+        }));
+    }
 
-        CompletableFuture.runAsync(() -> {
-            var response = llm.chatStructured(messages);
-            server.execute(() -> finishDecision(requestId, response.orElse(null)));
-        }).exceptionally(error -> {
-            server.execute(() -> finishDecision(requestId, null));
-            return null;
-        });
+    private boolean available() {
+        return npc.isAlive() && !npc.isRemoved() && !npc.isTrading() && !npc.isSleeping()
+            && !npc.isNoAi() && !npc.isBaby() && !npc.isPassenger();
+    }
+
+    public void cancelDecision() {
+        var request = pendingDecision;
+        if (request == null) return;
+        // cancel() can run completion handlers inline on the server thread.
+        decisionSequence++;
+        pendingDecision = null;
+        request.cancel(true);
     }
 
     /** Force one immediate decision for in-game debugging and demonstrations. */
     public boolean requestDecisionNow() {
-        if (paused || requestInFlight
+        if (paused || pendingDecision != null || !available()
             || !(npc.level() instanceof net.minecraft.server.level.ServerLevel)) {
             return false;
         }
@@ -241,8 +281,8 @@ public class NPCBrain {
             + "coordinates, or abilities. In daylight, prefer useful work, restocking, or "
             + "coordination; at night, sleep unless a nearby player or urgent need matters; "
             + "treat danger and FOOD_SHORTAGE as reasons to change the routine. Preserve the "
-            + "TRADE action for merchants with an engaged player; other professions should use GO_TO_WORK. "
-            + "long-term goal unless circumstances justify changing it. The goal must be a short priority phrase; "
+            + "TRADE action for merchants preparing stock. Player services require an explicit player command. "
+            + "Keep the current long-term goal unless circumstances justify changing it. The goal must be a short priority phrase; "
             + "do not include progress numbers, status text, parentheses, or an action name. Respond with JSON only in this exact shape: "
             + "{\"action\":\"ACTION\",\"dialogue\":\"short optional thought\","
             + "\"goal\":\"short long-term priority\"}.";
@@ -266,9 +306,7 @@ public class NPCBrain {
             Map.of("role", "user", "content", "Decide what this villager should do next."));
     }
 
-    private void finishDecision(long requestId, LLMResponse response) {
-        requestInFlight = false;
-        if (requestId != decisionSequence || paused || !npc.isAlive()) return;
+    private void finishDecision(LLMResponse response) {
         npc.markDecisionObserved();
 
         if (response == null || !response.hasAction()) {
@@ -383,9 +421,9 @@ public class NPCBrain {
                     rememberActionOutcome("Follow action: " + npc.getLastActionOutcome(), 25);
                 }
             }
-            case GO_TO_WORK -> startGoal(new WorkGoal(professionBehavior.getWorkDurationTicks(npc)));
+            case GO_TO_WORK -> startGoal(new WorkGoal(ProfessionBehavior.forProfession(npc.getProfession()).getWorkDurationTicks(npc)));
             case TRADE -> startGoal(new WorkGoal(
-                GoalType.TRADE, professionBehavior.getWorkDurationTicks(npc)));
+                GoalType.TRADE, ProfessionBehavior.forProfession(npc.getProfession()).getWorkDurationTicks(npc)));
             case SLEEP -> startGoal(new SleepGoal());
             case EAT -> eat(npc);
             case WANDER -> startGoal(new WanderGoal());
@@ -414,20 +452,15 @@ public class NPCBrain {
     }
 
     private void eat(AINPCEntity npc) {
-        net.minecraft.world.item.ItemStack food = null;
-        for (var item : List.of(
-            net.minecraft.world.item.Items.BREAD,
-            net.minecraft.world.item.Items.CARROT,
-            net.minecraft.world.item.Items.POTATO,
-            net.minecraft.world.item.Items.BEETROOT,
-            net.minecraft.world.item.Items.WHEAT)) {
-            food = npc.getInventory().removeItemType(item, 1);
-            if (!food.isEmpty()) break;
+        var inventory = npc.getInventory();
+        var food = net.minecraft.world.item.ItemStack.EMPTY;
+        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+            if (!VillageStorage.isFood(inventory.getItem(slot))) continue;
+            food = inventory.removeItem(slot, 1);
+            break;
         }
-        if (food == null || food.isEmpty()) {
-            food = takeFoodFromNearbyStorage(npc);
-        }
-        if (food == null || food.isEmpty()) {
+        if (food.isEmpty()) food = VillageStorage.takeFood(npc);
+        if (food.isEmpty()) {
             npc.setLastActionOutcome("wanted to eat but had no food");
             rememberActionOutcome("Could not eat because no food was available", 30);
             if (npc.getWorkplacePos() != null) startGoal(new RestockGoal());
@@ -439,31 +472,17 @@ public class NPCBrain {
         npc.setLastActionOutcome("ate " + food.getHoverName().getString());
     }
 
-    private net.minecraft.world.item.ItemStack takeFoodFromNearbyStorage(AINPCEntity npc) {
-        if (!(npc.level() instanceof net.minecraft.server.level.ServerLevel level)) {
-            return net.minecraft.world.item.ItemStack.EMPTY;
-        }
-        net.minecraft.core.BlockPos center = npc.getWorkplacePos() != null
-            ? npc.getWorkplacePos() : npc.blockPosition();
-        for (int dx = -6; dx <= 6; dx++) {
-            for (int dy = -2; dy <= 2; dy++) {
-                for (int dz = -6; dz <= 6; dz++) {
-                    if (!(level.getBlockEntity(center.offset(dx, dy, dz))
-                        instanceof net.minecraft.world.Container container)) continue;
-                    for (int slot = 0; slot < container.getContainerSize(); slot++) {
-                        var stack = container.getItem(slot);
-                        if (isFood(stack)) return container.removeItem(slot, 1);
-                    }
-                }
-            }
-        }
-        return net.minecraft.world.item.ItemStack.EMPTY;
+    /** A pending conversation owns the villager until it ends. */
+    public boolean forceAction(String rawAction) {
+        return !paused && !npc.isInConversation() && applyExternalAction(rawAction);
     }
 
     /** Apply an action requested during a conversation while autonomy is paused. */
     public boolean applyExternalAction(String rawAction) {
         var parsedAction = NPCAction.parse(rawAction);
-        if (parsedAction.isEmpty()) return false;
+        if (parsedAction.isEmpty() || !available()) return false;
+        cancelDecision();
+        nextDecisionTick = tickCounter + DECISION_INTERVAL_TICKS;
         NPCAction action = validateAction(parsedAction.get());
         npc.setLastAutonomousDecision(action.name());
         recordActionSelection(parsedAction.get(), action, "conversation requested");
@@ -472,8 +491,13 @@ public class NPCBrain {
     }
 
     private void startGoal(NPCGoal goal) {
+        if (goal instanceof SleepGoal && tickCounter < nextSleepAttempt) {
+            npc.setLastActionOutcome("waiting before checking the claimed bed again");
+            return;
+        }
         currentGoal = goal;
         currentGoal.start(npc);
+        if (goal instanceof SleepGoal) nextSleepAttempt = tickCounter + 200;
     }
 
     private void startFallbackIfNeeded() {
@@ -507,7 +531,8 @@ public class NPCBrain {
     private void startFallbackGoal() {
         interruptCurrentGoal();
         long time = npc.level().getOverworldClockTime() % 24000;
-        boolean night = time > 13000;
+        boolean night = time >= 13000;
+        var village = VillageCoordinator.snapshot(npc);
 
         if (npc.level() instanceof net.minecraft.server.level.ServerLevel level
             && level.isThundering() && npc.getHomePos() != null) {
@@ -517,42 +542,29 @@ public class NPCBrain {
             npc.setLastActionOutcome("fallback: eating because hunger was low");
             eat(npc);
         } else if (hasFood(npc)
-            && VillageCoordinator.snapshot(npc).hungryResidents() > 0) {
+            && village.hungryResidents() > 0) {
             startGoal(new CoordinateGoal());
-        } else if (VillageCoordinator.snapshot(npc).pressure().contains("MATERIAL_SHORTAGE")
+        } else if (village.pressure().contains("MATERIAL_SHORTAGE")
             && npc.getWorkplacePos() != null) {
             startGoal(new RestockGoal());
         } else if (npc.getNeeds().safety() < 30 && npc.getHomePos() != null) {
             npc.setLastActionOutcome("low safety; returning home");
             startHomeGoal();
-        } else if (npc.getNeeds().energy() < 25 && npc.getHomePos() != null) {
+        } else if (night && npc.getNeeds().energy() < 25 && npc.getHomePos() != null) {
             startGoal(new SleepGoal());
         } else if (npc.getNeeds().social() < 20) {
             startGoal(new SocializeGoal());
         } else if (night && npc.getHomePos() != null) {
             startGoal(new SleepGoal());
         } else if (!night && npc.getWorkplacePos() != null) {
-            startGoal(new WorkGoal(professionBehavior.getWorkDurationTicks(npc)));
+            startGoal(new WorkGoal(ProfessionBehavior.forProfession(npc.getProfession()).getWorkDurationTicks(npc)));
         } else {
             startGoal(new WanderGoal());
         }
     }
 
     private boolean hasFood(AINPCEntity npc) {
-        return npc.getInventory().getItems().stream().anyMatch(stack ->
-            stack.is(net.minecraft.world.item.Items.BREAD)
-                || stack.is(net.minecraft.world.item.Items.CARROT)
-                || stack.is(net.minecraft.world.item.Items.POTATO)
-                || stack.is(net.minecraft.world.item.Items.BEETROOT)
-                || stack.is(net.minecraft.world.item.Items.WHEAT));
-    }
-
-    private boolean isFood(net.minecraft.world.item.ItemStack stack) {
-        return stack.is(net.minecraft.world.item.Items.BREAD)
-            || stack.is(net.minecraft.world.item.Items.CARROT)
-            || stack.is(net.minecraft.world.item.Items.POTATO)
-            || stack.is(net.minecraft.world.item.Items.BEETROOT)
-            || stack.is(net.minecraft.world.item.Items.WHEAT);
+        return npc.getInventory().getItems().stream().anyMatch(VillageStorage::isFood);
     }
 
     private void interruptCurrentGoal() {
@@ -568,16 +580,17 @@ public class NPCBrain {
 
     public void pause() {
         paused = true;
+        cancelDecision();
     }
 
     public void resume() {
         paused = false;
-        nextDecisionTick = tickCounter + 1;
+        nextDecisionTick = Math.max(nextDecisionTick, tickCounter + 1);
     }
 
     public void interrupt() {
+        cancelDecision();
         interruptCurrentGoal();
-        decisionSequence++;
     }
 
     public NPCGoal getCurrentGoal() {

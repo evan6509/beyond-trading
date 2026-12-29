@@ -8,6 +8,7 @@ import com.beyondtrading.llm.LLMInterface;
 import com.beyondtrading.llm.ModelListFetcher;
 import com.beyondtrading.llm.WorldContext;
 import com.beyondtrading.npc.data.NPCData;
+import com.beyondtrading.npc.goal.WorkGoal;
 import com.beyondtrading.npc.data.Profession;
 import com.beyondtrading.npc.schedule.VillageCoordinator;
 import com.beyondtrading.npc.schedule.NPCScheduler;
@@ -64,32 +65,48 @@ public class NPCCommand {
             return builder.buildFuture();
         };
 
+    private static final Map<ServerPlayer, CompletableFuture<?>> pendingAsks = new java.util.IdentityHashMap<>();
+
+    private static boolean canManage(CommandSourceStack source) {
+        return source.permissions().hasPermission(net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER);
+    }
+
+    public static void disconnect(ServerPlayer player) {
+        var request = pendingAsks.remove(player);
+        if (request != null) request.cancel(true);
+    }
+
+    public static void clear() {
+        List.copyOf(pendingAsks.keySet()).forEach(NPCCommand::disconnect);
+    }
+
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(literal("ask")
             .then(argument("message", StringArgumentType.greedyString())
                 .executes(ctx -> {
                     String message = StringArgumentType.getString(ctx, "message");
                     var source = ctx.getSource();
-                    source.sendSuccess(() -> Component.literal("§7[You] " + message), false);
-
+                    var server = source.getServer();
                     ServerPlayer player = source.getPlayer();
-                    String context = player != null
-                        ? "\n\n" + WorldContext.build(player)
-                        : "";
-
-                    CompletableFuture.runAsync(() -> {
-                        llm.ask(List.of(
-                            Map.of("role", "system", "content",
-                                WorldContext.getSystemPrompt() + context),
-                            Map.of("role", "user", "content", message)
-                        )).ifPresentOrElse(
-                            response -> source.getServer().execute(() ->
-                                source.sendSuccess(() ->
-                                    Component.literal("§e[LLM] " + response), false)),
-                            () -> source.getServer().execute(() ->
-                                source.sendFailure(Component.literal("§cLLM request failed")))
-                        );
-                    });
+                    if (player != null && pendingAsks.containsKey(player)) {
+                        source.sendFailure(Component.literal("§7Your last question is still pending."));
+                        return 0;
+                    }
+                    source.sendSuccess(() -> Component.literal("§7[You] " + message), false);
+                    String context = player != null ? "\n\n" + WorldContext.build(player) : "";
+                    var request = llm.askAsync(List.of(
+                        Map.of("role", "system", "content", WorldContext.getSystemPrompt() + context),
+                        Map.of("role", "user", "content", message)));
+                    if (player != null) pendingAsks.put(player, request);
+                    request.whenComplete((answer, error) -> server.execute(() -> {
+                        if (player != null && (!pendingAsks.remove(player, request)
+                            || player.hasDisconnected() || player.isRemoved())) return;
+                        if (error != null || answer.isEmpty()) {
+                            source.sendFailure(Component.literal("§cLLM request failed"));
+                        } else {
+                            source.sendSuccess(() -> Component.literal("§e[LLM] " + answer.get()), false);
+                        }
+                    }));
 
                     return 1;
                 }))
@@ -103,6 +120,7 @@ public class NPCCommand {
                 return 1;
             })
             .then(argument("name", StringArgumentType.greedyString())
+                .requires(NPCCommand::canManage)
                 .suggests(MODEL_SUGGESTIONS)
                 .executes(ctx -> {
                     String name = StringArgumentType.getString(ctx, "name").strip();
@@ -111,35 +129,40 @@ public class NPCCommand {
                         return 0;
                     }
                     var config = ModConfig.get();
-                    config.llm = new com.beyondtrading.config.LLMConfig(
+                    var next = new com.beyondtrading.config.LLMConfig(
                         config.llm.baseUrl(), config.llm.apiKey(), name, config.llm.timeoutMs(),
                         config.llm.reasoningEffort());
-                    config.save();
+                    if (!config.update(next)) {
+                        ctx.getSource().sendFailure(Component.literal("§cCannot save model settings. Check the server configuration."));
+                        return 0;
+                    }
+                    ModelListFetcher.refreshInBackground();
                     ctx.getSource().sendSuccess(() ->
                         Component.literal("§aModel set to: §7" + name), false);
                     return 1;
                 }))
             .then(literal("refresh")
+                .requires(NPCCommand::canManage)
                 .executes(ctx -> {
                     ctx.getSource().sendSuccess(() ->
                         Component.literal("§7Fetching model list..."), false);
-                    CompletableFuture.runAsync(() -> {
-                        ModelListFetcher.refresh();
+                    var source = ctx.getSource();
+                    var player = source.getPlayer();
+                    var server = source.getServer();
+                    ModelListFetcher.refreshAsync().whenComplete((unused, error) -> server.execute(() -> {
+                        if (player != null && (player.hasDisconnected() || player.isRemoved())) return;
                         var models = ModelListFetcher.getCachedModels();
-                        ctx.getSource().getServer().execute(() -> {
-                            if (models.isEmpty()) {
-                                ctx.getSource().sendFailure(
-                                    Component.literal("§cNo models found or server unreachable"));
-                            } else {
-                                ctx.getSource().sendSuccess(() ->
-                                    Component.literal("§aFound " + models.size() + " model(s): §7"
-                                        + String.join(", ", models)), false);
-                            }
-                        });
-                    });
+                        if (error != null || models.isEmpty()) {
+                            source.sendFailure(Component.literal("§cNo models found or server unreachable"));
+                        } else {
+                            source.sendSuccess(() -> Component.literal("§aFound " + models.size()
+                                + " model(s): §7" + String.join(", ", models)), false);
+                        }
+                    }));
                     return 1;
                 }))
             .then(literal("reasoning")
+                .requires(NPCCommand::canManage)
                 .then(argument("effort", StringArgumentType.word())
                     .suggests(REASONING_SUGGESTIONS)
                     .executes(ctx -> {
@@ -151,10 +174,13 @@ public class NPCCommand {
                             return 0;
                         }
                         var config = ModConfig.get();
-                        config.llm = new com.beyondtrading.config.LLMConfig(
+                        var next = new com.beyondtrading.config.LLMConfig(
                             config.llm.baseUrl(), config.llm.apiKey(), config.llm.model(),
                             config.llm.timeoutMs(), effort);
-                        config.save();
+                        if (!config.update(next)) {
+                            ctx.getSource().sendFailure(Component.literal("§cCannot save model settings. Check the server configuration."));
+                            return 0;
+                        }
                         ctx.getSource().sendSuccess(() -> Component.literal(
                             "§aReasoning effort set to: §7" + effort), false);
                         return 1;
@@ -162,9 +188,13 @@ public class NPCCommand {
         );
 
         dispatcher.register(literal("beyondtrading")
-            .requires(source -> source.permissions().hasPermission(
-                net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER))
+            .then(literal("service")
+                .requires(source -> source.getPlayer() != null)
+                .then(service("bread", Profession.MERCHANT))
+                .then(service("book", Profession.LIBRARIAN))
+                .then(service("repair", Profession.BLACKSMITH)))
             .then(literal("summon")
+                .requires(NPCCommand::canManage)
                 .then(argument("pos", Vec3Argument.vec3())
                     .executes(ctx -> {
                         ServerLevel level = ctx.getSource().getLevel();
@@ -207,12 +237,14 @@ public class NPCCommand {
                             return summonNPC(level, pos, name, profession);
                         }))))
             .then(literal("inspect")
+                .requires(NPCCommand::canManage)
                 .then(argument("target", EntityArgument.entity())
                     .executes(ctx -> {
                         Entity entity = EntityArgument.getEntity(ctx, "target");
                         return inspectNPC(ctx.getSource(), entity);
                     })))
             .then(literal("decide")
+                .requires(NPCCommand::canManage)
                 .then(argument("target", EntityArgument.entity())
                     .executes(ctx -> {
                         Entity entity = EntityArgument.getEntity(ctx, "target");
@@ -230,6 +262,7 @@ public class NPCCommand {
                         return 1;
                     })))
             .then(literal("action")
+                .requires(NPCCommand::canManage)
                 .then(argument("target", EntityArgument.entity())
                     .then(argument("action", StringArgumentType.word())
                         .suggests(ACTION_SUGGESTIONS)
@@ -240,9 +273,12 @@ public class NPCCommand {
                                     "§cTarget is not an AI villager."));
                                 return 0;
                             }
+                            if (npc.isInConversation()) {
+                                ctx.getSource().sendFailure(Component.literal("§cEnd the villager's conversation before forcing an action."));
+                                return 0;
+                            }
                             String action = StringArgumentType.getString(ctx, "action");
-                            if (!NPCAction.parse(action).isPresent()
-                                || !npc.getNPCBrain().applyExternalAction(action)) {
+                            if (!npc.getNPCBrain().forceAction(action)) {
                                 ctx.getSource().sendFailure(Component.literal(
                                     "§cAction was invalid or could not be started."));
                                 return 0;
@@ -252,6 +288,7 @@ public class NPCCommand {
                             return 1;
                         }))))
             .then(literal("config")
+                .requires(NPCCommand::canManage)
                 .executes(ctx -> {
                     var config = ModConfig.get().llm;
                     String endpoint = ModelListFetcher.getWorkingBaseUrl();
@@ -270,6 +307,7 @@ public class NPCCommand {
                     return 1;
                 }))
             .then(literal("verify")
+                .requires(NPCCommand::canManage)
                 .executes(ctx -> verifyRuntime(ctx.getSource())))
         );
     }
@@ -299,8 +337,7 @@ public class NPCCommand {
 
                 agents++;
                 if (npc.getType() != ModEntities.AI_NPC) nonVanillaIdentity++;
-                boolean healthy = npc.getNpcData() != null
-                    && npc.getNPCBrain() != null
+                boolean healthy = npc.isAgentReady()
                     && !npc.getCurrentGoals().isEmpty()
                     && npc.getMemory() != null;
                 if (!healthy) unhealthy++;
@@ -340,6 +377,28 @@ public class NPCCommand {
         return passed ? 1 : 0;
     }
 
+    // Match an exact nearby name or UUID so ordinary players do not need selector permissions.
+    private static com.mojang.brigadier.builder.LiteralArgumentBuilder<CommandSourceStack> service(
+            String action, Profession expected) {
+        return literal(action).then(argument("villager", StringArgumentType.greedyString())
+            .executes(ctx -> {
+                var source = ctx.getSource();
+                var player = source.getPlayerOrException();
+                String name = StringArgumentType.getString(ctx, "villager").strip();
+                var matches = player.level().getEntitiesOfClass(AINPCEntity.class,
+                    player.getBoundingBox().inflate(4), npc -> npc.distanceToSqr(player) <= 16
+                        && (npc.getNpcName().equalsIgnoreCase(name) || npc.getStringUUID().equalsIgnoreCase(name)));
+                if (matches.size() != 1 || matches.getFirst().getProfession() != expected) {
+                    source.sendFailure(Component.literal("Name one nearby " + expected.displayName()
+                        + " for this service. Use the villager UUID if names overlap."));
+                    return 0;
+                }
+                var result = WorkGoal.acceptService(matches.getFirst(), player);
+                player.sendSystemMessage(Component.literal(result.message()));
+                return result.success() ? 1 : 0;
+            }));
+    }
+
     private static int summonNPC(ServerLevel level, Vec3 pos, String name, String professionOverride) {
         NPCData data = loadNPCData(name);
         if (data == null) {
@@ -361,9 +420,8 @@ public class NPCCommand {
         npc.setPos(pos.x, pos.y, pos.z);
         npc.setHomePos(BlockPos.containing(pos));
         npc.setWorkplacePos(BlockPos.containing(pos));
-        npc.setNpcData(data);
-        level.addFreshEntity(npc);
-        npc.getNPCBrain();
+        npc.initializeSummoned(data);
+        if (!level.addFreshEntity(npc)) return 0;
         npc.saveToDisk();
         BeyondTradingMod.LOGGER.info("Summoned NPC {} ({}) at {}", data.name(), data.profession(), pos);
         return 1;

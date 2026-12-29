@@ -31,8 +31,8 @@ public class CoordinateGoal extends NPCGoal {
 
     @Override
     public void tick(AINPCEntity npc) {
-        if (target == null || !target.isAlive()) {
-            ticksRemaining -= 10;
+        if (target == null || !target.isAlive() || target.isRemoved() || target.level() != npc.level()) {
+            ticksRemaining = 0;
             return;
         }
         if (npc.distanceToSqr(target) > 9.0) {

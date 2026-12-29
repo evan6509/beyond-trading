@@ -1,9 +1,11 @@
 package com.beyondtrading.entity;
 
+import com.beyondtrading.npc.data.AgentText;
 import com.beyondtrading.BeyondTradingMod;
 import com.beyondtrading.npc.ConversationManager;
 import com.beyondtrading.npc.brain.NPCBrain;
 import com.beyondtrading.npc.behavior.NPCAction;
+import com.beyondtrading.npc.data.AgentFiles;
 import com.beyondtrading.npc.data.NPCData;
 import com.beyondtrading.npc.data.NPCMemory;
 import com.beyondtrading.npc.data.NPCNeeds;
@@ -25,13 +27,6 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.Mob;
-import net.minecraft.world.entity.PathfinderMob;
-import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
-import net.minecraft.world.entity.ai.attributes.Attributes;
-import net.minecraft.world.entity.ai.goal.FloatGoal;
-import net.minecraft.world.entity.ai.goal.LookAtPlayerGoal;
-import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.npc.villager.VillagerProfession;
@@ -43,7 +38,6 @@ import net.minecraft.world.phys.Vec3;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -73,6 +67,9 @@ public class AINPCEntity extends Villager {
     private long lastDecisionGameTime;
     private boolean decisionObservedThisSession;
     private boolean dataLoaded;
+    private boolean saveBlocked;
+    private boolean trackingAgent;
+    private boolean explicitRole;
 
     public AINPCEntity(EntityType<? extends Villager> entityType, Level level) {
         super(entityType, level);
@@ -92,24 +89,24 @@ public class AINPCEntity extends Villager {
         this.dataLoaded = false;
     }
 
-    @Override
-    protected void registerGoals() {
-        this.goalSelector.addGoal(0, new FloatGoal(this));
-        this.goalSelector.addGoal(1, new LookAtPlayerGoal(this, Player.class, 8.0F));
-        this.goalSelector.addGoal(2, new RandomLookAroundGoal(this));
+    // Inherit Villager.customServerAiStep. It owns trade XP, reputation,
+    // job acquisition and workstation restocking as well as the vanilla Brain.
+    void startTrackingAgent() {
+        trackingAgent = true;
+        getNPCBrain();
+        NPCScheduler.get().register(this);
+        lastMemoryFlush = System.currentTimeMillis() - Math.floorMod(getUUID().hashCode(), 30_000);
     }
 
-    public static AttributeSupplier.Builder createAttributes() {
-        return Mob.createMobAttributes()
-            .add(Attributes.MAX_HEALTH, 20.0)
-            .add(Attributes.MOVEMENT_SPEED, 0.5);
-    }
-
-    @Override
-    protected void customServerAiStep(ServerLevel level) {
-        // Vanilla Villager has its own Brain and schedule. The agent brain is
-        // the authority for autonomous decisions; retaining both schedulers
-        // would make navigation and goals fight each other every tick.
+    public void stopTrackingAgent() {
+        if (!trackingAgent) return;
+        trackingAgent = false;
+        NPCScheduler.get().unregister(this);
+        ConversationManager.get().unload(this);
+        if (brain != null) brain.interrupt();
+        followTarget = null;
+        lastPlayerInteracted = null;
+        saveToDisk();
     }
 
     @Override
@@ -122,32 +119,31 @@ public class AINPCEntity extends Villager {
                 && ConversationManager.get().isEngaged(serverPlayer)) {
                 ConversationManager.get().disengage(serverPlayer);
             }
-            setLastPlayerInteracted(player);
-            return super.interact(player, hand, hitPos);
+            if (inConversation || isTrading()) return InteractionResult.PASS;
+            InteractionResult result = super.interact(player, hand, hitPos);
+            if (getTradingPlayer() == player) {
+                setLastPlayerInteracted(player);
+                getNPCBrain().interrupt();
+                clearFollowTarget();
+            }
+            return result;
         }
         if (level().isClientSide()) return InteractionResult.SUCCESS;
-        ConversationManager.get().engage((ServerPlayer) player, this);
+        if (isTrading() || !(player instanceof ServerPlayer speaker)) return InteractionResult.PASS;
+        ConversationManager.get().engage(speaker, this);
         return InteractionResult.SUCCESS;
     }
 
     /** Feed ordinary vanilla-client trades back into the agent's social state. */
     @Override
     public void notifyTrade(MerchantOffer offer) {
+        Player customer = getTradingPlayer();
         super.notifyTrade(offer);
-        // Native trading can remain open longer than the ordinary player
-        // influence window. While the vanilla merchant screen is active,
-        // the stored player is still the authoritative trade participant;
-        // do not lose the memory/relationship update merely because the
-        // conversation-style expiry elapsed.
-        if (!(level() instanceof ServerLevel)
-            || !(lastPlayerInteracted instanceof ServerPlayer player)
-            || !player.isAlive()
-            || player.level() != level()
-            || (!hasRecentPlayerInteraction() && !isTrading())) {
-            return;
-        }
+        if (!(level() instanceof ServerLevel) || !(customer instanceof ServerPlayer player)
+            || !player.isAlive() || player.level() != level()) return;
+        setLastPlayerInteracted(player);
 
-        int day = (int) (level().getLevelData().getGameTime() / 24000);
+        int day = (int) (level().getOverworldClockTime() / 24000);
         remember(day, "Completed a vanilla trade with " + player.getScoreboardName(), 35);
         Relationship current = getRelationship(player.getUUID().toString());
         if (current == null) {
@@ -162,23 +158,29 @@ public class AINPCEntity extends Villager {
     }
 
     @Override
-    public void remove(Entity.RemovalReason reason) {
-        NPCScheduler.get().unregister(this);
-        saveToDisk();
-        super.remove(reason);
+    public void onRemoval(Entity.RemovalReason reason) {
+        stopTrackingAgent();
+        super.onRemoval(reason);
     }
 
     @Override
     public void aiStep() {
         super.aiStep();
-        if (level().isClientSide()) return;
-
-        // Initialize autonomy as soon as a server-side NPC is loaded. Without
-        // this, the brain only existed after a player interacted with it.
-        getNPCBrain();
+        if (!(level() instanceof ServerLevel level) || !trackingAgent || !isAlive()) return;
+        if (tickCount % 20 == 0) {
+            VillagerConversionManager.refreshAnchors(this, level);
+            updateNaturalRole();
+        }
+        // Only advance custom work on vanilla entity ticks, never in inactive chunks.
+        if (isNoAi() || isBaby() || isPassenger() || isTrading()) {
+            if (brain != null) brain.cancelDecision();
+            return;
+        }
         needs.tick(this);
+        getNPCBrain().tick();
 
-        if (followTarget != null && !isFollowTargetValid()) {
+        if (!hasRecentPlayerInteraction()) lastPlayerInteracted = null;
+        if (followTarget != null && (!isFollowTargetValid() || isSleeping())) {
             clearFollowTarget();
         } else if (followTarget != null && followTarget.isAlive()) {
             if (distanceToSqr(followTarget) > 3.0) {
@@ -197,10 +199,13 @@ public class AINPCEntity extends Villager {
 
     // ---- Brain / Autonomy ----
 
+    public boolean isAgentReady() {
+        return trackingAgent && brain != null && npcData != null && !saveBlocked;
+    }
+
     public NPCBrain getNPCBrain() {
         if (brain == null && level() instanceof ServerLevel) {
             brain = new NPCBrain(this);
-            NPCScheduler.get().register(this);
         }
         return brain;
     }
@@ -241,44 +246,54 @@ public class AINPCEntity extends Villager {
         dataLoaded = true;
 
         Path file = getDataFile();
-        if (file == null || !Files.exists(file)) return;
+        if (file == null || Files.notExists(file)) return;
 
         try {
             String json = Files.readString(file);
             NPCSaveData saved = GSON.fromJson(json, NPCSaveData.class);
-            if (saved != null) {
-                this.npcData = saved.npcData;
+            if (saved == null) throw new IOException("Empty NPC record");
+            saved.validate();
+            this.npcData = saved.npcData;
+            // Older summoned merchants used NONE natively. Preserve their saved AI role
+            // without assigning a new vanilla profession or touching existing offers.
+            this.explicitRole = saved.explicitRole != null ? saved.explicitRole
+                : Profession.byName(npcData.profession()) == Profession.MERCHANT
+                    && VillagerConversionManager.mapProfession(this) == Profession.NONE;
+            // Old files have no dimension. Keep their anchors for backward compatibility.
+            if (saved.dimension == null || saved.dimension.equals(level().dimension().identifier().toString())) {
                 if (saved.homeX != null) this.homePos = new BlockPos(saved.homeX, saved.homeY, saved.homeZ);
                 if (saved.workX != null) this.workplacePos = new BlockPos(saved.workX, saved.workY, saved.workZ);
-                if (saved.currentGoals != null) addNormalizedGoals(saved.currentGoals);
-                if (saved.relationships != null) this.relationships.addAll(saved.relationships);
-                if (saved.longTermGoal != null) {
-                    String normalizedGoal = normalizeLongTermGoal(saved.longTermGoal);
-                    if (!normalizedGoal.isBlank()) this.longTermGoal = normalizedGoal;
-                }
-                if (saved.longTermGoalProgress != null) {
-                    this.longTermGoalProgress = Math.max(0, Math.min(100, saved.longTermGoalProgress));
-                }
-                if (saved.lastAutonomousDecision != null) {
-                    this.lastAutonomousDecision = saved.lastAutonomousDecision;
-                }
-                if (saved.lastActionOutcome != null) {
-                    this.lastActionOutcome = saved.lastActionOutcome;
-                }
-                if (saved.hunger != null && saved.energy != null && saved.safety != null && saved.social != null) {
-                    needs.setValues(saved.hunger, saved.energy, saved.safety, saved.social);
-                }
-                if (npcData != null && currentGoals.isEmpty() && npcData.defaultGoals() != null) {
-                    addNormalizedGoals(npcData.defaultGoals());
-                }
-                if (npcData != null && isPlaceholderLongTermGoal(longTermGoal)) {
-                    longTermGoal = Profession.byName(npcData.profession()).defaultLongTermGoal();
-                }
-                syncVanillaProfession();
+            }
+            if (saved.currentGoals != null) addNormalizedGoals(saved.currentGoals);
+            if (saved.relationships != null) this.relationships.addAll(saved.relationships);
+            if (saved.longTermGoal != null) {
+                String normalizedGoal = normalizeLongTermGoal(saved.longTermGoal);
+                if (!normalizedGoal.isBlank()) this.longTermGoal = normalizedGoal;
+            }
+            if (saved.longTermGoalProgress != null) {
+                this.longTermGoalProgress = Math.max(0, Math.min(100, saved.longTermGoalProgress));
+            }
+            if (saved.lastAutonomousDecision != null) {
+                this.lastAutonomousDecision = saved.lastAutonomousDecision;
+            }
+            if (saved.lastActionOutcome != null) {
+                this.lastActionOutcome = saved.lastActionOutcome;
+            }
+            if (saved.hunger != null && saved.energy != null && saved.safety != null && saved.social != null) {
+                needs.setValues(saved.hunger, saved.energy, saved.safety, saved.social);
+            }
+            if (npcData != null && currentGoals.isEmpty() && npcData.defaultGoals() != null) {
+                addNormalizedGoals(npcData.defaultGoals());
+            }
+            if (npcData != null && isPlaceholderLongTermGoal(longTermGoal)) {
+                longTermGoal = Profession.byName(npcData.profession()).defaultLongTermGoal();
             }
             BeyondTradingMod.LOGGER.debug("Loaded NPC data for {} ({})", getNpcName(), getUUID());
         } catch (Exception e) {
-            BeyondTradingMod.LOGGER.warn("Failed to load NPC data for {}: {}", getUUID(), e.getMessage());
+            // Keep the original bytes intact for manual recovery, even on subsequent
+            // unload and server-stop saves. An unreadable record is not a new UUID.
+            saveBlocked = true;
+            BeyondTradingMod.LOGGER.warn("Preserving unreadable NPC record {}. Saving disabled for this agent: {}", file, e.getMessage());
         }
     }
 
@@ -290,12 +305,16 @@ public class AINPCEntity extends Villager {
         // shutdown before anything has asked for its identity. Never persist
         // a blank NPC record just because the save happened early.
         NPCData identity = getNpcData();
+        if (saveBlocked) {
+            flushData();
+            return;
+        }
 
         try {
-            Files.createDirectories(file.getParent());
-
             NPCSaveData saved = new NPCSaveData();
             saved.npcData = identity;
+            saved.dimension = level().dimension().identifier().toString();
+            saved.explicitRole = explicitRole;
             if (homePos != null) { saved.homeX = homePos.getX(); saved.homeY = homePos.getY(); saved.homeZ = homePos.getZ(); }
             if (workplacePos != null) { saved.workX = workplacePos.getX(); saved.workY = workplacePos.getY(); saved.workZ = workplacePos.getZ(); }
             saved.currentGoals = List.copyOf(this.currentGoals);
@@ -309,14 +328,7 @@ public class AINPCEntity extends Villager {
             saved.lastAutonomousDecision = lastAutonomousDecision;
             saved.lastActionOutcome = lastActionOutcome;
 
-            Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
-            Files.writeString(temporary, GSON.toJson(saved));
-            try {
-                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING);
-            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
-            }
+            AgentFiles.replace(file, GSON.toJson(saved));
             BeyondTradingMod.LOGGER.debug("Saved NPC data for {} ({})", getNpcName(), getUUID());
         } catch (IOException e) {
             BeyondTradingMod.LOGGER.warn("Failed to save NPC data for {}: {}", getUUID(), e.getMessage());
@@ -325,7 +337,27 @@ public class AINPCEntity extends Villager {
         if (memory != null) memory.flush();
     }
 
-    private static class NPCSaveData {
+    static class NPCSaveData {
+        Boolean explicitRole;
+        String dimension;
+
+        void validate() throws IOException {
+            if (npcData == null || npcData.name() == null || npcData.name().isBlank()
+                || npcData.profession() == null || npcData.profession().isBlank()
+                || (hunger == null) != (energy == null) || (energy == null) != (safety == null)
+                || (safety == null) != (social == null)
+                || partial(homeX, homeY, homeZ) || partial(workX, workY, workZ)
+                || (relationships != null && relationships.stream().anyMatch(r ->
+                    r == null || r.targetId() == null || r.targetName() == null || r.type() == null))
+                || (npcData.traits() != null && npcData.traits().stream().anyMatch(java.util.Objects::isNull))) {
+                throw new IOException("Incomplete NPC record");
+            }
+        }
+
+        private static boolean partial(Integer x, Integer y, Integer z) {
+            return (x == null) != (y == null) || (x == null) != (z == null);
+        }
+
         NPCData npcData;
         Integer homeX, homeY, homeZ;
         Integer workX, workY, workZ;
@@ -381,7 +413,7 @@ public class AINPCEntity extends Villager {
         if (GoalProgressPolicy.meaningfullyDifferent(longTermGoal, normalized)) {
             longTermGoalProgress = 0;
         }
-        longTermGoal = normalized.length() > 160 ? normalized.substring(0, 160) : normalized;
+        longTermGoal = AgentText.compact(normalized, 160);
     }
 
     /** Keep model status annotations out of the durable human-readable goal. */
@@ -409,25 +441,45 @@ public class AINPCEntity extends Villager {
         if (data != null && isPlaceholderLongTermGoal(longTermGoal)) {
             longTermGoal = Profession.byName(data.profession()).defaultLongTermGoal();
         }
-        syncVanillaProfession();
     }
 
-    private void syncVanillaProfession() {
+    private void updateNaturalRole() {
+        if (explicitRole || npcData == null) return;
+        Profession role = VillagerConversionManager.mapProfession(this);
+        Profession previous = getProfession();
+        if (role == previous) return;
+        if (previous.defaultLongTermGoal().equals(longTermGoal)) {
+            longTermGoal = role.defaultLongTermGoal();
+            longTermGoalProgress = 0;
+        }
+        npcData = new NPCData(npcData.name(), role.name(), npcData.traits(), npcData.homeId(),
+            npcData.workplaceId(), role.availableGoals());
+        setCurrentGoals(role.availableGoals());
+        if (brain != null) brain.interrupt();
+    }
+
+    /** Only newly summoned villagers may receive a synthetic vanilla profession. */
+    public void initializeSummoned(NPCData data) {
+        setNpcData(data);
+        explicitRole = true;
+        setCustomName(Component.literal(data.name()));
         if (!(level() instanceof ServerLevel serverLevel)) return;
         Profession profession = getProfession();
-        // MERCHANT and NONE are custom categories. Preserve the native
-        // profession for adopted fletchers, clerics, masons, etc. so their
-        // original villager identity and offers remain intact.
-        if (profession == Profession.MERCHANT || profession == Profession.NONE) return;
+        if (profession == Profession.NONE) return;
         ResourceKey<VillagerProfession> professionKey = switch (profession) {
             case FARMER -> VillagerProfession.FARMER;
             case LIBRARIAN -> VillagerProfession.LIBRARIAN;
             case BLACKSMITH -> VillagerProfession.TOOLSMITH;
             case EXPLORER -> VillagerProfession.CARTOGRAPHER;
+            case MERCHANT -> VillagerProfession.FLETCHER;
             default -> VillagerProfession.NONE;
         };
         var professions = serverLevel.registryAccess().lookupOrThrow(Registries.VILLAGER_PROFESSION);
         setVillagerData(getVillagerData().withProfession(professions.getOrThrow(professionKey)));
+        // Vanilla ResetProfession drops an untraded novice's career without a job site.
+        // New command summons start with the minimum XP that locks their chosen trade.
+        setVillagerXp(Math.max(1, getVillagerXp()));
+        refreshBrain(serverLevel);
     }
 
     public NPCData getNpcData() {
@@ -445,14 +497,14 @@ public class AINPCEntity extends Villager {
     }
 
     public String getNpcName() {
+        Component currentName = getCustomName();
+        if (currentName != null) {
+            String visible = currentName.getString();
+            if (!visible.isBlank()) return visible;
+        }
         NPCData d = getNpcData();
         return d != null && d.name() != null && !d.name().isBlank()
             ? d.name() : "Villager " + getUUID().toString().substring(0, 4);
-    }
-
-    @Override
-    public Component getName() {
-        return Component.literal(getNpcName());
     }
 
     public void setLastAutonomousDecision(String decision) {
@@ -483,9 +535,7 @@ public class AINPCEntity extends Villager {
             this.lastActionOutcome = "none";
             return;
         }
-        String normalized = outcome.strip();
-        this.lastActionOutcome = normalized.length() > 240
-            ? normalized.substring(0, 240) : normalized;
+        this.lastActionOutcome = AgentText.compact(outcome, 240);
     }
 
     public String getLastActionOutcome() {
@@ -592,6 +642,11 @@ public class AINPCEntity extends Villager {
         this.lastPlayerInteractionGameTime = level().getGameTime();
     }
 
+    public void forgetPlayer(Player player) {
+        if (lastPlayerInteracted == player) lastPlayerInteracted = null;
+        if (followTarget == player) clearFollowTarget();
+    }
+
     public Player getLastPlayerInteracted() {
         return lastPlayerInteracted;
     }
@@ -603,7 +658,9 @@ public class AINPCEntity extends Villager {
 
     public boolean hasRecentPlayerInteraction() {
         return lastPlayerInteracted != null
-            && lastPlayerInteracted.isAlive()
+            && lastPlayerInteracted.isAlive() && !lastPlayerInteracted.isRemoved()
+            && (!(lastPlayerInteracted instanceof ServerPlayer player) || !player.hasDisconnected())
+            && lastPlayerInteracted.level() == level()
             && level().getGameTime() - lastPlayerInteractionGameTime <= 2400;
     }
 
