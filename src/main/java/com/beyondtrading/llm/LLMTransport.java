@@ -25,6 +25,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** One client, request budget and model catalog per Minecraft server lifetime. */
@@ -47,10 +48,14 @@ final class LLMTransport {
         }
     }
 
-    static synchronized void start(HttpClient client, Supplier<LLMConfig> config) {
+    static void start(HttpClient client, Supplier<LLMConfig> config) {
+        start(client, config, System::nanoTime);
+    }
+
+    static synchronized void start(HttpClient client, Supplier<LLMConfig> config, LongSupplier probeClock) {
         if (active != null) throw new IllegalStateException("LLM transport already running");
         stopped = false;
-        active = new LLMTransport(client, config);
+        active = new LLMTransport(client, config, probeClock);
     }
 
     static void stop() {
@@ -74,10 +79,10 @@ final class LLMTransport {
     private final Set<CompletableFuture<?>> activeCalls = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
 
-    private LLMTransport(HttpClient client, Supplier<LLMConfig> config) {
+    private LLMTransport(HttpClient client, Supplier<LLMConfig> config, LongSupplier probeClock) {
         this.client = client;
         this.config = config;
-        this.models = new ModelListFetcher(this);
+        this.models = new ModelListFetcher(this, probeClock);
         deadlines.setRemoveOnCancelPolicy(true);
     }
 

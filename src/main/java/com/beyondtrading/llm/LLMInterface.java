@@ -60,12 +60,19 @@ public class LLMInterface {
             try {
                 return request(call, catalog, config, snapshot, structured).map(parse);
             } catch (IOException e) {
-                if (e instanceof ConnectException || catalog.detected() != null) {
+                if (e instanceof ConnectException || e instanceof ModelNotFoundException
+                        || catalog.detected() != null) {
                     transport.models.recover(catalog);
                 }
                 throw e;
             }
         });
+    }
+
+    private static final class ModelNotFoundException extends IOException {
+        ModelNotFoundException() {
+            super("Local model or endpoint no longer available");
+        }
     }
 
     private static Optional<String> request(LLMTransport.Call call, ModelListFetcher.Catalog catalog,
@@ -94,7 +101,7 @@ public class LLMInterface {
 
             // Negotiate only rejected options. A failed connection, timeout, server
             // error or unparseable success must never re-submit a completion.
-            if (status == 404) throw new IOException("Local model or endpoint no longer available");
+            if (status == 404) throw new ModelNotFoundException();
             if (status != 400 && status != 422 && status != 413) return Optional.empty();
             String detail = response.body().toLowerCase(Locale.ROOT);
             if (status == 413 || contextRejected(detail)) {

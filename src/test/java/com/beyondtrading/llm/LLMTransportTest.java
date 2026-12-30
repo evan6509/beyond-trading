@@ -23,6 +23,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -38,9 +39,11 @@ class LLMTransportTest {
     private static final String MODELS = """
         {"data":[{"id":"z"},{"id":"a"},{"id":"a"}]}
         """;
+    private static final String NO_MODELS = "{\"data\":[]}";
 
     private final HttpClient client = mock(HttpClient.class);
     private final BlockingQueue<Exchange> requests = new LinkedBlockingQueue<>();
+    private final AtomicLong probeNanos = new AtomicLong();
     private final LLMInterface llm = new LLMInterface();
     private volatile LLMConfig config = new LLMConfig(BASE, "configured", "missing", 10_000, "on");
 
@@ -55,7 +58,7 @@ class LLMTransportTest {
             requests.add(exchange);
             return exchange.pending();
         });
-        LLMTransport.start(client, () -> config);
+        LLMTransport.start(client, () -> config, probeNanos::get);
     }
 
     @AfterEach
@@ -191,7 +194,7 @@ class LLMTransportTest {
         assertEquals(1234, fallback.request().uri().getPort());
         assertEquals("Bearer lm-studio", fallback.authorization());
         fallback.reply(200, MODELS);
-        take().reply(200, "{\"data\":[]}");
+        take().reply(200, NO_MODELS);
         discovery.get(2, TimeUnit.SECONDS);
         assertEquals(List.of("a", "z"), ModelListFetcher.getCachedModels());
 
@@ -257,15 +260,48 @@ class LLMTransportTest {
         initial.get(2, TimeUnit.SECONDS);
         assertEquals(BASE, ModelListFetcher.getWorkingBaseUrl());
         var empty = ModelListFetcher.refreshAsync();
-        for (int port : List.of(9876, 1234, 8000)) {
-            Exchange probe = take();
-            assertEquals(port, probe.request().uri().getPort());
-            probe.reply(200, "{\"data\":[]}");
-        }
+        replyToProbes(NO_MODELS);
         empty.get(2, TimeUnit.SECONDS);
         assertNull(ModelListFetcher.getWorkingBaseUrl());
         assertNull(ModelListFetcher.getWorkingApiKey());
         assertTrue(ModelListFetcher.getCachedModels().isEmpty());
+    }
+
+    @Test
+    void modelNotFoundAfterEmptyStartupDiscoversLateModelForNextCompletion() throws Exception {
+        startWithEmptyCatalog();
+        probeNanos.set(TimeUnit.SECONDS.toNanos(15));
+        var missing = llm.askAsync(INPUT);
+        Exchange completion = take();
+        assertEquals("missing", completion.json().get("model").getAsString());
+        completion.reply(404, "model not found");
+        assertTrue(missing.get(2, TimeUnit.SECONDS).isEmpty());
+
+        replyToProbes(MODELS);
+        awaitDiscoveryIdle();
+        assertEquals(List.of("a", "z"), ModelListFetcher.getCachedModels());
+        assertTrue(requests.isEmpty(), "The failed completion must not be replayed");
+
+        var next = llm.askAsync(INPUT);
+        Exchange recovered = take();
+        assertEquals(BASE + "/chat/completions", recovered.request().uri().toString());
+        assertEquals("a", recovered.json().get("model").getAsString());
+        recovered.reply(200, ANSWER);
+        assertEquals(Optional.of("hello"), next.get(2, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void repeatedModelNotFoundResponsesRespectTheDiscoveryCooldown() throws Exception {
+        startWithEmptyCatalog();
+        for (int second : List.of(14, 15, 29)) {
+            probeNanos.set(TimeUnit.SECONDS.toNanos(second));
+            var missing = llm.chatAsync(INPUT, true);
+            take().reply(404, "model not found");
+            assertTrue(missing.get(2, TimeUnit.SECONDS).isEmpty());
+            if (second == 15) replyToProbes(NO_MODELS);
+            awaitDiscoveryIdle();
+            assertTrue(requests.isEmpty());
+        }
     }
 
     @Test
@@ -328,6 +364,30 @@ class LLMTransportTest {
         config = new LLMConfig("http://[::1]:9876/v1/", "configured", "model", 10_000);
         llm.askAsync(INPUT);
         assertEquals("/v1/chat/completions", take().request().uri().getPath());
+    }
+
+    private void startWithEmptyCatalog() throws Exception {
+        ModelListFetcher.refreshInBackground();
+        replyToProbes(NO_MODELS);
+        awaitDiscoveryIdle();
+        assertNull(ModelListFetcher.getWorkingBaseUrl());
+    }
+
+    private void replyToProbes(String configuredModels) throws InterruptedException {
+        Exchange configured = take();
+        assertEquals(BASE + "/models", configured.request().uri().toString());
+        configured.reply(200, configuredModels);
+        for (int port : List.of(1234, 8000)) {
+            Exchange fallback = take();
+            assertEquals(port, fallback.request().uri().getPort());
+            assertEquals("/v1/models", fallback.request().uri().getPath());
+            fallback.reply(200, NO_MODELS);
+        }
+    }
+
+    private void awaitDiscoveryIdle() throws Exception {
+        // Queue a barrier on the single discovery worker without requesting another refresh.
+        assertTrue(LLMTransport.current().probe(2_000, false, call -> true).get(2, TimeUnit.SECONDS));
     }
 
     private Exchange take() throws InterruptedException {
