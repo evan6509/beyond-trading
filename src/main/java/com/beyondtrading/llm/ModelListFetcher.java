@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 public final class ModelListFetcher {
     private static final int PROBE_TIMEOUT_MS = 5_000;
@@ -32,6 +33,7 @@ public final class ModelListFetcher {
     }
 
     private final LLMTransport transport;
+    private final LongSupplier clock;
     private volatile Catalog catalog = Catalog.empty(null);
     private Endpoint probing;
     private String probingModel;
@@ -39,8 +41,9 @@ public final class ModelListFetcher {
     private CompletableFuture<Void> refresh;
     private long lastProbe;
 
-    ModelListFetcher(LLMTransport transport) {
+    ModelListFetcher(LLMTransport transport, LongSupplier clock) {
         this.transport = transport;
+        this.clock = clock;
     }
 
     Catalog snapshot(LLMConfig config) {
@@ -91,7 +94,7 @@ public final class ModelListFetcher {
     private synchronized CompletableFuture<Void> request(boolean background) {
         var config = transport.config.get();
         Endpoint configured = Endpoint.configured(config);
-        long now = System.nanoTime();
+        long now = clock.getAsLong();
         if (configured.equals(probing) && java.util.Objects.equals(config.model(), probingModel)) {
             if (!refresh.isDone()) return refresh;
             if (background && now - lastProbe < TimeUnit.SECONDS.toNanos(15)) {

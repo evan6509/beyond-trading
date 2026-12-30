@@ -42,6 +42,7 @@ class LLMTransportTest {
     private final HttpClient client = mock(HttpClient.class);
     private final BlockingQueue<Exchange> requests = new LinkedBlockingQueue<>();
     private final LLMInterface llm = new LLMInterface();
+    private volatile long discoveryNanos;
     private volatile LLMConfig config = new LLMConfig(BASE, "configured", "missing", 10_000, "on");
 
     @BeforeEach
@@ -55,7 +56,7 @@ class LLMTransportTest {
             requests.add(exchange);
             return exchange.pending();
         });
-        LLMTransport.start(client, () -> config);
+        LLMTransport.start(client, () -> config, () -> discoveryNanos);
     }
 
     @AfterEach
@@ -269,6 +270,43 @@ class LLMTransportTest {
     }
 
     @Test
+    void modelNotFoundAfterEmptyStartupRediscoversOnlyAfterCooldown() throws Exception {
+        ModelListFetcher.refreshInBackground();
+        for (int i = 0; i < 3; i++) take().reply(200, "{\"data\":[]}");
+        awaitDiscoveryIdle();
+        assertNull(ModelListFetcher.getWorkingBaseUrl());
+
+        discoveryNanos = TimeUnit.SECONDS.toNanos(14);
+        var early = llm.askAsync(INPUT);
+        take().reply(404, "model not found");
+        assertTrue(early.get(2, TimeUnit.SECONDS).isEmpty());
+        awaitDiscoveryIdle();
+        assertTrue(requests.isEmpty());
+
+        discoveryNanos = TimeUnit.SECONDS.toNanos(15);
+        var failed = llm.askAsync(INPUT);
+        Exchange missing = take();
+        assertEquals("missing", missing.json().get("model").getAsString());
+        missing.reply(404, "model not found");
+        assertTrue(failed.get(2, TimeUnit.SECONDS).isEmpty());
+
+        Exchange probe = take();
+        assertEquals("/v1/models", probe.request().uri().getPath());
+        probe.reply(200, MODELS);
+        take().reply(200, "{\"data\":[]}");
+        take().reply(200, "{\"data\":[]}");
+        awaitDiscoveryIdle();
+        assertEquals(BASE, ModelListFetcher.getWorkingBaseUrl());
+        assertTrue(requests.isEmpty());
+
+        var next = llm.askAsync(INPUT);
+        Exchange completion = take();
+        assertEquals("a", completion.json().get("model").getAsString());
+        completion.reply(200, ANSWER);
+        assertEquals(Optional.of("hello"), next.get(2, TimeUnit.SECONDS));
+    }
+
+    @Test
     void supersededProbeAndOldServerCannotPublishAStaleCatalog() throws Exception {
         var obsolete = ModelListFetcher.refreshAsync();
         Exchange old = take();
@@ -328,6 +366,11 @@ class LLMTransportTest {
         config = new LLMConfig("http://[::1]:9876/v1/", "configured", "model", 10_000);
         llm.askAsync(INPUT);
         assertEquals("/v1/chat/completions", take().request().uri().getPath());
+    }
+
+    private void awaitDiscoveryIdle() throws Exception {
+        // A no-op on the single discovery worker runs after any scheduled probes and publication.
+        assertTrue(LLMTransport.current().probe(2_000, false, call -> true).get(3, TimeUnit.SECONDS));
     }
 
     private Exchange take() throws InterruptedException {

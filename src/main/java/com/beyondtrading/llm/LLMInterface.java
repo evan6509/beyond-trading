@@ -23,6 +23,12 @@ public class LLMInterface {
     // Hidden reasoning and the final message share the completion budget.
     private static final int THINKING_MAX_TOKENS = 8_192;
 
+    private static final class ModelNotFoundException extends IOException {
+        ModelNotFoundException() {
+            super("Local model or endpoint no longer available");
+        }
+    }
+
     public static void beginShutdown() {
         LLMTransport.stop();
     }
@@ -60,7 +66,7 @@ public class LLMInterface {
             try {
                 return request(call, catalog, config, snapshot, structured).map(parse);
             } catch (IOException e) {
-                if (e instanceof ConnectException || catalog.detected() != null) {
+                if (catalog.detected() != null || e instanceof ConnectException || e instanceof ModelNotFoundException) {
                     transport.models.recover(catalog);
                 }
                 throw e;
@@ -94,7 +100,7 @@ public class LLMInterface {
 
             // Negotiate only rejected options. A failed connection, timeout, server
             // error or unparseable success must never re-submit a completion.
-            if (status == 404) throw new IOException("Local model or endpoint no longer available");
+            if (status == 404) throw new ModelNotFoundException();
             if (status != 400 && status != 422 && status != 413) return Optional.empty();
             String detail = response.body().toLowerCase(Locale.ROOT);
             if (status == 413 || contextRejected(detail)) {
