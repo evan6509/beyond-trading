@@ -462,8 +462,10 @@ public class AINPCEntity extends Villager {
         // Adoption generated multiple traits and no location IDs, even for named villagers.
         if (npcData.homeId() != null || npcData.workplaceId() != null
             || List.of("friendly").equals(npcData.traits())) return true;
-        // Older merchants had an agent role but no vanilla profession.
-        return profession == Profession.MERCHANT && VillagerConversionManager.mapProfession(this) == Profession.NONE;
+        // Preserve sparse merchant records. A natural merchant can lose its job
+        // before the agent file catches up, but still has its adoption traits.
+        return (npcData.traits() == null || npcData.traits().isEmpty())
+            && profession == Profession.MERCHANT && VillagerConversionManager.mapProfession(this) == Profession.NONE;
     }
 
     private static ResourceKey<VillagerProfession> summonedProfession(Profession profession) {
