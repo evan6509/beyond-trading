@@ -254,11 +254,9 @@ public class AINPCEntity extends Villager {
             if (saved == null) throw new IOException("Empty NPC record");
             saved.validate();
             this.npcData = saved.npcData;
-            // Older summoned merchants used NONE natively. Preserve their saved AI role
-            // without assigning a new vanilla profession or touching existing offers.
-            this.explicitRole = saved.explicitRole != null ? saved.explicitRole
-                : Profession.byName(npcData.profession()) == Profession.MERCHANT
-                    && VillagerConversionManager.mapProfession(this) == Profession.NONE;
+            Profession role = getProfession();
+            this.explicitRole = saved.explicitRole != null ? saved.explicitRole : hasLegacySummonRole(role);
+            if (explicitRole) protectSummonedProfession(summonedProfession(role));
             // Old files have no dimension. Keep their anchors for backward compatibility.
             if (saved.dimension == null || saved.dimension.equals(level().dimension().identifier().toString())) {
                 if (saved.homeX != null) this.homePos = new BlockPos(saved.homeX, saved.homeY, saved.homeZ);
@@ -286,7 +284,7 @@ public class AINPCEntity extends Villager {
                 addNormalizedGoals(npcData.defaultGoals());
             }
             if (npcData != null && isPlaceholderLongTermGoal(longTermGoal)) {
-                longTermGoal = Profession.byName(npcData.profession()).defaultLongTermGoal();
+                longTermGoal = role.defaultLongTermGoal();
             }
             BeyondTradingMod.LOGGER.debug("Loaded NPC data for {} ({})", getNpcName(), getUUID());
         } catch (Exception e) {
@@ -458,27 +456,46 @@ public class AINPCEntity extends Villager {
         if (brain != null) brain.interrupt();
     }
 
+    private boolean hasLegacySummonRole(Profession profession) {
+        if (profession == Profession.NONE) return false;
+        // The old command saved template location IDs or the single default trait.
+        // Adoption generated multiple traits and no location IDs, even for named villagers.
+        if (npcData.homeId() != null || npcData.workplaceId() != null
+            || List.of("friendly").equals(npcData.traits())) return true;
+        // Older merchants had an agent role but no vanilla profession.
+        return profession == Profession.MERCHANT && VillagerConversionManager.mapProfession(this) == Profession.NONE;
+    }
+
+    private static ResourceKey<VillagerProfession> summonedProfession(Profession profession) {
+        return switch (profession) {
+            case FARMER -> VillagerProfession.FARMER;
+            case LIBRARIAN -> VillagerProfession.LIBRARIAN;
+            case BLACKSMITH -> VillagerProfession.TOOLSMITH;
+            case EXPLORER -> VillagerProfession.CARTOGRAPHER;
+            case MERCHANT -> VillagerProfession.FLETCHER;
+            case NONE -> VillagerProfession.NONE;
+        };
+    }
+
+    private void protectSummonedProfession(ResourceKey<VillagerProfession> profession) {
+        // Before the first Brain tick, prevent ResetProfession from dropping a novice's
+        // offers. Never reassign a saved profession, even if it differs from the AI role.
+        if (profession == VillagerProfession.NONE || getVillagerXp() != 0) return;
+        var current = getVillagerData();
+        if (current.level() == 1 && current.profession().is(profession)) setVillagerXp(1);
+    }
+
     /** Only newly summoned villagers may receive a synthetic vanilla profession. */
     public void initializeSummoned(NPCData data) {
         setNpcData(data);
         explicitRole = true;
         setCustomName(Component.literal(data.name()));
         if (!(level() instanceof ServerLevel serverLevel)) return;
-        Profession profession = getProfession();
-        if (profession == Profession.NONE) return;
-        ResourceKey<VillagerProfession> professionKey = switch (profession) {
-            case FARMER -> VillagerProfession.FARMER;
-            case LIBRARIAN -> VillagerProfession.LIBRARIAN;
-            case BLACKSMITH -> VillagerProfession.TOOLSMITH;
-            case EXPLORER -> VillagerProfession.CARTOGRAPHER;
-            case MERCHANT -> VillagerProfession.FLETCHER;
-            default -> VillagerProfession.NONE;
-        };
+        ResourceKey<VillagerProfession> professionKey = summonedProfession(getProfession());
+        if (professionKey == VillagerProfession.NONE) return;
         var professions = serverLevel.registryAccess().lookupOrThrow(Registries.VILLAGER_PROFESSION);
         setVillagerData(getVillagerData().withProfession(professions.getOrThrow(professionKey)));
-        // Vanilla ResetProfession drops an untraded novice's career without a job site.
-        // New command summons start with the minimum XP that locks their chosen trade.
-        setVillagerXp(Math.max(1, getVillagerXp()));
+        protectSummonedProfession(professionKey);
         refreshBrain(serverLevel);
     }
 

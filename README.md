@@ -66,10 +66,12 @@ can take food and supplies relevant to their roles. Both farming and ground-item
 drops marked by the mod, including merged stacks. Old unmarked drops from
 before installation may have no owner information.
 
-New professional villagers summoned by command start with one trade XP so
-they keep their chosen career without a workstation. Natural villagers can
-still change jobs. Agents approach only their own claimed beds and leave
-sleep and wake-up to Minecraft.
+Professional villagers summoned by command start with one trade XP so
+they keep their chosen career without a workstation. On upgrade, older
+command summons with a matching vanilla profession get the same protection
+if they are still novices with zero XP. Existing offers stay intact.
+Natural villagers can still change jobs. Agents approach only their own
+claimed beds and leave sleep and wake-up to Minecraft.
 
 ## Quick start
 
