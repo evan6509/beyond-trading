@@ -2,12 +2,9 @@ package com.beyondtrading.npc.schedule;
 
 import com.beyondtrading.entity.AINPCEntity;
 import com.beyondtrading.npc.data.Relationship;
-import com.beyondtrading.npc.data.Profession;
-import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.monster.Monster;
-import net.minecraft.world.Container;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 
@@ -37,18 +34,17 @@ public final class VillageCoordinator {
         List<AINPCEntity> residents = level.getEntitiesOfClass(AINPCEntity.class,
             source.getBoundingBox().inflate(VILLAGE_RADIUS),
             npc -> npc.isAlive());
-        int residentFood = residents.stream()
-            .mapToInt(VillageCoordinator::foodCount)
-            .sum();
         Map<String, Integer> materials = new LinkedHashMap<>();
         residents.forEach(npc -> addInventoryMaterials(materials, npc));
-        Map<String, Integer> storedMaterials = nearbyStoredMaterials(source, level);
-        storedMaterials.forEach((key, count) -> materials.merge(key, count, Integer::sum));
-        int storedFood = storedMaterials.entrySet().stream()
+        for (var pantry : VillageStorage.pantries(source)) {
+            for (int slot = 0; slot < pantry.getContainerSize(); slot++) {
+                addMaterial(materials, pantry.getItem(slot));
+            }
+        }
+        int food = materials.entrySet().stream()
             .filter(entry -> isFoodKey(entry.getKey()))
             .mapToInt(Map.Entry::getValue)
             .sum();
-        int food = residentFood + storedFood;
         int hungry = (int) residents.stream()
             .filter(npc -> npc.getNeeds().hunger() < 35)
             .count();
@@ -78,30 +74,20 @@ public final class VillageCoordinator {
     }
 
     /**
-     * Shares one food item when possible and always exchanges local knowledge.
+     * Shares one useful item when possible and always exchanges local knowledge.
      * Both sides receive a memory and relationship change, making coordination
      * observable after the action has finished.
      */
     public static CoordinationResult coordinate(AINPCEntity source, AINPCEntity target) {
-        if (target == null || target == source || !target.isAlive()
+        if (target == null || target == source || !source.isAlive() || !target.isAlive()
             || source.level() != target.level()
             || source.distanceToSqr(target) > 9.0) {
             return new CoordinationResult(false, "could not meet the neighbor");
         }
 
-        ItemStack shared = takeHelpfulSupply(source, target);
+        ItemStack shared = shareHelpfulSupply(source, target);
         String sharedName = shared.isEmpty() ? null : shared.getHoverName().getString();
-        boolean supplyShared = false;
-        if (!shared.isEmpty() && target.getInventory().canAddItem(shared)) {
-            ItemStack leftover = target.getInventory().addItem(shared);
-            if (leftover.isEmpty()) {
-                supplyShared = true;
-            } else {
-                source.getInventory().addItem(leftover);
-            }
-        } else if (!shared.isEmpty()) {
-            source.getInventory().addItem(shared);
-        }
+        boolean supplyShared = !shared.isEmpty();
 
         int day = (int) (source.level().getOverworldClockTime() / 24000);
         String event = supplyShared
@@ -136,67 +122,30 @@ public final class VillageCoordinator {
         return new CoordinationResult(true, event);
     }
 
-    private static ItemStack takeHelpfulSupply(AINPCEntity source, AINPCEntity target) {
-        for (ItemStack stack : source.getInventory().getItems()) {
-            if (!stack.isEmpty() && isHelpfulFor(target, stack)) {
-                return source.getInventory().removeItemType(stack.getItem(), 1);
-            }
+    private static ItemStack shareHelpfulSupply(AINPCEntity source, AINPCEntity target) {
+        var inventory = source.getInventory();
+        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+            ItemStack stack = inventory.getItem(slot);
+            if (stack.isEmpty() || !VillageStorage.isUseful(target, stack)) continue;
+            ItemStack moved = InventoryPlan.move(inventory, slot, target.getInventory(), 1);
+            if (!moved.isEmpty()) return moved;
         }
         return ItemStack.EMPTY;
     }
 
-    /** Lower values make a resident a higher-priority coordination target. */
+    /** Called from a comparator. Check only this resident's needs and carried supplies. */
     public static int supportPriority(AINPCEntity npc) {
         if (npc.getNeeds().hunger() < 35) return 0;
-        if (snapshot(npc).pressure().contains("MATERIAL_SHORTAGE")) return 1;
-        if (npc.getNeeds().energy() < 30) return 2;
-        return 3;
-    }
-
-    private static boolean isHelpfulFor(AINPCEntity target, ItemStack stack) {
-        if (target.getNeeds().hunger() < 35 && isFood(stack)) return true;
-        Profession profession = target.getProfession();
-        return switch (profession) {
-            case FARMER -> stack.is(Items.WHEAT_SEEDS) || stack.is(Items.CARROT)
-                || stack.is(Items.POTATO) || stack.is(Items.BEETROOT);
-            case BLACKSMITH -> stack.is(Items.IRON_INGOT) || stack.is(Items.COAL);
-            case LIBRARIAN -> stack.is(Items.PAPER) || stack.is(Items.LEATHER);
-            case MERCHANT -> stack.is(Items.BREAD) || stack.is(Items.WHEAT)
-                || stack.is(Items.EMERALD);
-            case EXPLORER -> stack.is(Items.COMPASS) || stack.is(Items.MAP)
-                || stack.is(Items.BREAD);
+        var inventory = npc.getInventory();
+        boolean shortOfMaterials = switch (npc.getProfession()) {
+            case FARMER -> inventory.countItem(Items.WHEAT_SEEDS) < 1;
+            case BLACKSMITH -> inventory.countItem(Items.IRON_INGOT) < 1;
+            case LIBRARIAN -> inventory.countItem(Items.PAPER) < 3 || inventory.countItem(Items.LEATHER) < 1;
+            case MERCHANT -> inventory.countItem(Items.BREAD) < 1;
             default -> false;
         };
-    }
-
-    private static int foodCount(AINPCEntity npc) {
-        return npc.getInventory().getItems().stream()
-            .filter(stack -> {
-                String key = materialKey(stack);
-                return key != null && isFoodKey(key);
-            })
-            .mapToInt(ItemStack::getCount)
-            .sum();
-    }
-
-    private static Map<String, Integer> nearbyStoredMaterials(AINPCEntity source, ServerLevel level) {
-        BlockPos center = source.getWorkplacePos() != null
-            ? source.getWorkplacePos() : source.blockPosition();
-        Map<String, Integer> materials = new LinkedHashMap<>();
-        for (int dx = -6; dx <= 6; dx++) {
-            for (int dy = -2; dy <= 2; dy++) {
-                for (int dz = -6; dz <= 6; dz++) {
-                    if (!(level.getBlockEntity(center.offset(dx, dy, dz)) instanceof Container container)) {
-                        continue;
-                    }
-                    for (int slot = 0; slot < container.getContainerSize(); slot++) {
-                        ItemStack stack = container.getItem(slot);
-                        addMaterial(materials, stack);
-                    }
-                }
-            }
-        }
-        return materials;
+        if (shortOfMaterials) return 1;
+        return npc.getNeeds().energy() < 30 ? 2 : 3;
     }
 
     private static void addInventoryMaterials(Map<String, Integer> materials, AINPCEntity npc) {
@@ -215,6 +164,7 @@ public final class VillageCoordinator {
         if (stack.is(Items.BEETROOT)) return "beetroot";
         if (stack.is(Items.WHEAT)) return "wheat";
         if (stack.is(Items.WHEAT_SEEDS)) return "wheat_seeds";
+        if (stack.is(Items.BEETROOT_SEEDS)) return "beetroot_seeds";
         if (stack.is(Items.IRON_INGOT)) return "iron_ingot";
         if (stack.is(Items.COAL)) return "coal";
         if (stack.is(Items.PAPER)) return "paper";
@@ -224,11 +174,6 @@ public final class VillageCoordinator {
         if (stack.is(Items.MAP)) return "map";
         if (stack.is(Items.BOOK)) return "book";
         return null;
-    }
-
-    private static boolean isFood(ItemStack stack) {
-        String key = materialKey(stack);
-        return key != null && isFoodKey(key);
     }
 
     private static boolean isFoodKey(String key) {

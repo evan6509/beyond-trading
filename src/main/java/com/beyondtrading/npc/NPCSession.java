@@ -1,53 +1,58 @@
 package com.beyondtrading.npc;
 
+import com.beyondtrading.npc.data.AgentText;
 import com.beyondtrading.entity.AINPCEntity;
 import com.beyondtrading.npc.data.NPCMemory;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.LongSupplier;
 
 public class NPCSession {
     private static final int MAX_HISTORY_TURNS = 12;
     private static final int MAX_HISTORY_CHARS = 6_000;
     private static final int MAX_MESSAGE_CHARS = 1_200;
+    // Identity only. Pending chat filters must never retain the session or game objects.
+    final Object route = new Object();
     private final AINPCEntity npc;
     private final ServerPlayer player;
     private final NPCMemory memory;
     private final List<String[]> history;
-    private volatile long lastActivity;
-    private boolean responseInFlight;
+    private final LongSupplier clock;
+    private long lastActivity;
+    private CompletableFuture<?> pending;
 
-    public NPCSession(AINPCEntity npc, ServerPlayer player) {
+    NPCSession(AINPCEntity npc, ServerPlayer player, LongSupplier clock) {
         this.npc = npc;
         this.player = player;
         this.memory = npc.getMemory();
         this.history = new ArrayList<>();
-        this.lastActivity = System.currentTimeMillis();
-        this.responseInFlight = false;
+        this.clock = clock;
+        touch();
     }
 
     public AINPCEntity getNpc() { return npc; }
     public ServerPlayer getPlayer() { return player; }
     public NPCMemory getMemory() { return memory; }
-    public long getLastActivity() { return lastActivity; }
-    public synchronized void touch() { this.lastActivity = System.currentTimeMillis(); }
+    boolean expired() { return clock.getAsLong() - lastActivity >= 120_000_000_000L; }
+    private void touch() { lastActivity = clock.getAsLong(); }
 
-    public synchronized boolean beginResponse() {
-        if (responseInFlight) return false;
-        responseInFlight = true;
-        touch();
-        return true;
-    }
-
-    public synchronized void endResponse() {
-        responseInFlight = false;
+    void beginResponse(CompletableFuture<?> request) {
+        pending = request;
         touch();
     }
 
-    public synchronized boolean isResponseInFlight() { return responseInFlight; }
+    void endResponse() { pending = null; }
+    boolean isResponseInFlight() { return pending != null; }
 
-    public synchronized void addTurn(String playerMsg, String npcResponse) {
+    void cancel() {
+        if (pending != null) pending.cancel(true);
+        pending = null;
+    }
+
+    public void addTurn(String playerMsg, String npcResponse) {
         history.add(new String[]{clip(playerMsg), clip(npcResponse)});
         if (history.size() > MAX_HISTORY_TURNS) {
             history.remove(0);
@@ -55,7 +60,7 @@ public class NPCSession {
         touch();
     }
 
-    public synchronized String formatHistory() {
+    public String formatHistory() {
         if (history.isEmpty()) return "";
         List<String> selected = new ArrayList<>();
         int chars = 0;
@@ -78,9 +83,6 @@ public class NPCSession {
     }
 
     private static String clip(String text) {
-        if (text == null) return "";
-        String compact = text.replaceAll("\\s+", " ").trim();
-        return compact.length() <= MAX_MESSAGE_CHARS
-            ? compact : compact.substring(0, MAX_MESSAGE_CHARS) + "…";
+        return AgentText.compact(text, MAX_MESSAGE_CHARS);
     }
 }
