@@ -29,6 +29,7 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.entity.npc.villager.VillagerData;
 import net.minecraft.world.entity.npc.villager.VillagerProfession;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.level.Level;
@@ -254,11 +255,7 @@ public class AINPCEntity extends Villager {
             if (saved == null) throw new IOException("Empty NPC record");
             saved.validate();
             this.npcData = saved.npcData;
-            // Older summoned merchants used NONE natively. Preserve their saved AI role
-            // without assigning a new vanilla profession or touching existing offers.
-            this.explicitRole = saved.explicitRole != null ? saved.explicitRole
-                : Profession.byName(npcData.profession()) == Profession.MERCHANT
-                    && VillagerConversionManager.mapProfession(this) == Profession.NONE;
+            this.explicitRole = saved.explicitRole != null ? saved.explicitRole : wasLegacySummon(npcData);
             // Old files have no dimension. Keep their anchors for backward compatibility.
             if (saved.dimension == null || saved.dimension.equals(level().dimension().identifier().toString())) {
                 if (saved.homeX != null) this.homePos = new BlockPos(saved.homeX, saved.homeY, saved.homeZ);
@@ -288,6 +285,7 @@ public class AINPCEntity extends Villager {
             if (npcData != null && isPlaceholderLongTermGoal(longTermGoal)) {
                 longTermGoal = Profession.byName(npcData.profession()).defaultLongTermGoal();
             }
+            protectSummonedProfession();
             BeyondTradingMod.LOGGER.debug("Loaded NPC data for {} ({})", getNpcName(), getUUID());
         } catch (Exception e) {
             // Keep the original bytes intact for manual recovery, even on subsequent
@@ -443,6 +441,30 @@ public class AINPCEntity extends Villager {
         }
     }
 
+    private boolean wasLegacySummon(NPCData data) {
+        // Command templates supplied location IDs, and custom names used the single
+        // default trait. Adoption left both IDs null and always added a personality.
+        if (data.homeId() != null || data.workplaceId() != null || List.of("friendly").equals(data.traits())) {
+            return true;
+        }
+        // Retain the merchant fallback for sparse records. A natural merchant
+        // can have NONE natively after losing its job but still has its traits.
+        return (data.traits() == null || data.traits().isEmpty())
+            && Profession.byName(data.profession()) == Profession.MERCHANT
+            && VillagerConversionManager.mapProfession(this) == Profession.NONE;
+    }
+
+    private void protectSummonedProfession() {
+        // ResetProfession can clear a novice's offers on the first vanilla AI tick.
+        // Lock the existing career without reassigning it or generating new trades.
+        if (!explicitRole || getVillagerXp() != 0) return;
+        Profession role = getProfession();
+        if (role != Profession.NONE && getVillagerData().level() == VillagerData.MIN_VILLAGER_LEVEL
+            && VillagerConversionManager.mapProfession(this) == role) {
+            setVillagerXp(1);
+        }
+    }
+
     private void updateNaturalRole() {
         if (explicitRole || npcData == null) return;
         Profession role = VillagerConversionManager.mapProfession(this);
@@ -476,9 +498,7 @@ public class AINPCEntity extends Villager {
         };
         var professions = serverLevel.registryAccess().lookupOrThrow(Registries.VILLAGER_PROFESSION);
         setVillagerData(getVillagerData().withProfession(professions.getOrThrow(professionKey)));
-        // Vanilla ResetProfession drops an untraded novice's career without a job site.
-        // New command summons start with the minimum XP that locks their chosen trade.
-        setVillagerXp(Math.max(1, getVillagerXp()));
+        protectSummonedProfession();
         refreshBrain(serverLevel);
     }
 

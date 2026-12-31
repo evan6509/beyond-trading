@@ -6,14 +6,18 @@ import com.beyondtrading.npc.data.NPCNeeds;
 import com.beyondtrading.npc.data.Profession;
 import com.beyondtrading.npc.data.Relationship;
 import com.beyondtrading.npc.schedule.NPCScheduler;
+import com.google.gson.JsonParser;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.RegistryAccess;
-import net.minecraft.network.chat.Component;
-import net.minecraft.world.entity.ai.behavior.ResetProfession;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.attribute.EnvironmentAttributeSystem;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.ai.Brain;
+import net.minecraft.world.entity.ai.behavior.ResetProfession;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.npc.villager.VillagerData;
 import net.minecraft.world.entity.npc.villager.VillagerProfession;
@@ -215,20 +219,8 @@ class VillagerLifecycleTest {
     }
 
     @Test
-    void summonedProfessionSurvivesVanillaResetButOrdinaryNovicesStillChangeJobs() throws Exception {
-        when(level.registryAccess()).thenReturn(RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY));
-        var data = new VillagerData(BuiltInRegistries.VILLAGER_TYPE.getOrThrow(VillagerData.DEFAULT_TYPE),
-            BuiltInRegistries.VILLAGER_PROFESSION.getOrThrow(VillagerProfession.NONE), 1);
-        var current = new java.util.concurrent.atomic.AtomicReference<>(data);
-        var npc = agent();
-        doNothing().when(npc).setCustomName(any());
-        doNothing().when(npc).refreshBrain(level);
-        doReturn(mock(Brain.class)).when(npc).getBrain();
-        doAnswer(call -> current.get()).when(npc).getVillagerData();
-        doAnswer(call -> {
-            current.set(call.getArgument(0));
-            return null;
-        }).when(npc).setVillagerData(any());
+    void summonedProfessionSurvivesVanillaResetButOrdinaryNovicesStillChangeJobs() {
+        var npc = spy(novice(VillagerProfession.NONE));
         npc.initializeSummoned(new NPCData("Merchant", "MERCHANT", java.util.List.of("kind"),
             null, null, Profession.MERCHANT.availableGoals()));
         assertEquals(1, npc.getVillagerXp());
@@ -252,5 +244,123 @@ class VillagerLifecycleTest {
         restored.loadFromDisk();
         assertEquals("Original", restored.getNpcData().name());
         assertEquals("Renamed", restored.getNpcName());
+    }
+
+    // Use vanilla Brain, XP and offer storage so ResetProfession really can erase offers.
+    private AINPCEntity novice(ResourceKey<VillagerProfession> profession) {
+        when(level.registryAccess()).thenReturn(RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY));
+        when(level.environmentAttributes()).thenReturn(EnvironmentAttributeSystem.builder().build());
+        var npc = new AINPCEntity(EntityTypes.VILLAGER, level);
+        npc.setId(1);
+        npc.setUUID(id);
+        npc.setVillagerData(npc.getVillagerData().withProfession(level.registryAccess(), profession));
+        return npc;
+    }
+
+    private void updateRole(AINPCEntity npc) throws Exception {
+        var update = AINPCEntity.class.getDeclaredMethod("updateNaturalRole");
+        update.setAccessible(true);
+        update.invoke(npc);
+    }
+
+    @Test
+    void legacyThomasKeepsProfessionAndOriginalOffersWithoutAJobSite() throws Exception {
+        Files.writeString(record, """
+            {"npcData":{"name":"Thomas","profession":"FARMER","traits":["Friendly","Cautious","Hardworking"],
+                        "homeId":"farmhouse","workplaceId":"farm","defaultGoals":["GO_TO_WORK"]}}
+            """);
+        var npc = novice(VillagerProfession.FARMER);
+        var offers = new MerchantOffers();
+        var offer = mock(MerchantOffer.class);
+        offers.add(offer);
+        npc.setOffers(offers);
+        VillagerConversionManager.loaded(npc, level);
+        try {
+            assertFalse(ResetProfession.create().tryStart(level, npc, 1L));
+            updateRole(npc);
+            assertEquals(1, npc.getVillagerXp());
+            assertTrue(npc.getVillagerData().profession().is(VillagerProfession.FARMER));
+            assertEquals(Profession.FARMER, npc.getProfession());
+            assertSame(offers, npc.getOffers());
+            assertSame(offer, npc.getOffers().getFirst());
+        } finally {
+            npc.stopTrackingAgent();
+        }
+        var saved = JsonParser.parseString(Files.readString(record)).getAsJsonObject();
+        assertTrue(saved.get("explicitRole").getAsBoolean());
+    }
+
+    @Test
+    void legacyCustomSummonKeepsItsChosenRoleAcrossSavesAndRetainsTradeXp() throws Exception {
+        Files.writeString(record, """
+            {"npcData":{"name":"Ada","profession":"EXPLORER","traits":["friendly"]}}
+            """);
+        var npc = novice(VillagerProfession.CARTOGRAPHER);
+        npc.loadFromDisk();
+        assertFalse(ResetProfession.create().tryStart(level, npc, 1L));
+        npc.saveToDisk();
+
+        var restored = novice(VillagerProfession.CARTOGRAPHER);
+        restored.setVillagerXp(7);
+        restored.loadFromDisk();
+        assertEquals(7, restored.getVillagerXp());
+        restored.setVillagerData(restored.getVillagerData()
+            .withProfession(level.registryAccess(), VillagerProfession.NONE));
+        updateRole(restored);
+        assertEquals(Profession.EXPLORER, restored.getProfession());
+    }
+
+    @Test
+    void legacyMerchantKeepsItsRoleWithoutInventingANativeCareer() throws Exception {
+        Files.writeString(record, """
+            {"npcData":{"name":"Bram","profession":"MERCHANT"}}
+            """);
+        var npc = novice(VillagerProfession.NONE);
+        npc.loadFromDisk();
+        updateRole(npc);
+        assertEquals(Profession.MERCHANT, npc.getProfession());
+        assertTrue(npc.getVillagerData().profession().is(VillagerProfession.NONE));
+        assertEquals(0, npc.getVillagerXp());
+    }
+
+    @Test
+    void legacyNaturalMerchantCanLoseItsJobBeforeTheAgentRecordCatchesUp() throws Exception {
+        Files.writeString(record, """
+            {"npcData":{"name":"Bram","profession":"MERCHANT","traits":["sociable","opportunistic","loyal"]}}
+            """);
+        var npc = novice(VillagerProfession.NONE);
+        npc.loadFromDisk();
+        updateRole(npc);
+        assertEquals(Profession.NONE, npc.getProfession());
+    }
+
+    @Test
+    void legacyNaturalFarmerNamedThomasCanLoseAndChangeJobs() throws Exception {
+        Files.writeString(record, """
+            {"npcData":{"name":"Thomas","profession":"FARMER","traits":["patient","hardworking","witty"]}}
+            """);
+        var npc = novice(VillagerProfession.FARMER);
+        npc.setCustomName(Component.literal("Thomas"));
+        npc.loadFromDisk();
+        assertEquals(0, npc.getVillagerXp());
+        assertTrue(ResetProfession.create().tryStart(level, npc, 1L));
+        updateRole(npc);
+        assertEquals(Profession.NONE, npc.getProfession());
+        npc.setVillagerData(npc.getVillagerData().withProfession(level.registryAccess(), VillagerProfession.LIBRARIAN));
+        updateRole(npc);
+        assertEquals(Profession.LIBRARIAN, npc.getProfession());
+        assertEquals(Profession.LIBRARIAN.availableGoals(), npc.getCurrentGoals());
+    }
+
+    @Test
+    void savedNaturalFlagOverridesLegacySummonHints() throws Exception {
+        Files.writeString(record, """
+            {"explicitRole":false,"npcData":{"name":"Ada","profession":"FARMER","traits":["friendly"]}}
+            """);
+        var npc = novice(VillagerProfession.FARMER);
+        npc.loadFromDisk();
+        assertTrue(ResetProfession.create().tryStart(level, npc, 1L));
+        updateRole(npc);
+        assertEquals(Profession.NONE, npc.getProfession());
     }
 }
