@@ -1,5 +1,6 @@
 package com.beyondtrading.npc;
 
+import com.beyondtrading.npc.data.AgentText;
 import com.beyondtrading.BeyondTradingMod;
 import com.beyondtrading.entity.AINPCEntity;
 import com.beyondtrading.llm.LLMInterface;
@@ -10,8 +11,9 @@ import com.beyondtrading.npc.behavior.NPCAction;
 import com.beyondtrading.npc.data.NPCData;
 import com.beyondtrading.npc.data.Profession;
 import com.beyondtrading.npc.data.Relationship;
-import com.beyondtrading.npc.schedule.VillageCoordinator;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.PlayerChatMessage;
+import net.minecraft.network.chat.SignedMessageBody;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -20,217 +22,171 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.Locale;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.HashMap;
+import java.util.function.LongSupplier;
 
 public class ConversationManager {
-    private static ConversationManager instance;
-    private final ConcurrentHashMap<SessionKey, NPCSession> sessions = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<UUID, UUID> activeNPCChat = new ConcurrentHashMap<>();
-    private final LLMInterface llm = new LLMInterface();
-
-    private static final long TIMEOUT_MS = 120_000;
+    private static final ConversationManager INSTANCE = new ConversationManager(new LLMInterface(), System::nanoTime);
     private static final double MAX_DISTANCE = 15.0;
+    // All access, including prompt construction and callback delivery, is on the server thread.
+    private final Map<UUID, NPCSession> sessions = new HashMap<>();
+    // SignedMessageBody survives decoration and filtering by identity in 26.2.
+    // Weak identity keys release failed or abandoned filter requests without a timeout.
+    private final Map<SignedMessageBody, Object> privateRoutes =
+        new com.google.common.collect.MapMaker().weakKeys().makeMap();
+    private final LLMInterface llm;
+    private final LongSupplier clock;
 
-    private ConversationManager() {}
-
-    public static ConversationManager get() {
-        if (instance == null) instance = new ConversationManager();
-        return instance;
+    ConversationManager(LLMInterface llm, LongSupplier clock) {
+        this.llm = llm;
+        this.clock = clock;
     }
 
-    public record SessionKey(UUID playerId, UUID npcId) {}
+    public static ConversationManager get() { return INSTANCE; }
 
     public void engage(ServerPlayer player, AINPCEntity npc) {
-        UUID pid = player.getUUID();
-        UUID nid = npc.getUUID();
-        SessionKey key = new SessionKey(pid, nid);
-
-        // A player can only hold one conversation at a time. Close the old
-        // session first so its villager is resumed instead of remaining
-        // paused after the player walks over to someone else.
-        UUID previousNpc = activeNPCChat.get(pid);
-        if (previousNpc != null && !previousNpc.equals(nid)) {
-            disengage(player);
+        if (!available(player, npc)) return;
+        NPCSession previous = sessions.get(player.getUUID());
+        if (previous != null && previous.getNpc() == npc && previous.getPlayer() == player
+            && !previous.expired()) {
+            request(previous, null);
+            return;
         }
-
-        boolean occupiedBySomeoneElse = activeNPCChat.entrySet().stream()
-            .anyMatch(entry -> entry.getValue().equals(nid) && !entry.getKey().equals(pid));
-        if (occupiedBySomeoneElse) {
+        if (previous != null) close(previous, previous.getPlayer() == player);
+        if (npc.isInConversation()) {
             player.sendSystemMessage(Component.literal(
                 "§7[" + npc.getNpcName() + " is already talking to someone else]"));
             return;
         }
 
         npc.setLastPlayerInteracted(player);
-        npc.setInConversation(true);
         npc.getNPCBrain().interrupt();
-
-        activeNPCChat.put(pid, nid);
-
-        if (sessions.containsKey(key)) {
-            greet(player, npc);
-            return;
-        }
-
-        MinecraftServer server = ((ServerLevel) player.level()).getServer();
-        NPCSession session = new NPCSession(npc, player);
-        sessions.put(key, session);
-
+        npc.clearFollowTarget();
+        npc.setInConversation(true);
+        NPCSession session = new NPCSession(npc, player, clock);
+        sessions.put(player.getUUID(), session);
         player.sendSystemMessage(Component.literal(
             "§e[You are now talking to " + npc.getNpcName() + " — type in chat]"));
 
-        int day = (int) (server.overworld().getOverworldClockTime() / 24000);
-        npc.remember(day, "Met " + player.getScoreboardName(), 80);
+        if (npc.getRelationship(player.getUUID().toString()) == null) {
+            int day = (int) (npc.level().getOverworldClockTime() / 24000);
+            npc.remember(day, "Met " + player.getScoreboardName(), 80);
+        }
         updatePlayerRelationship(npc, player, 5);
         npc.getNeeds().onSocialInteraction();
         npc.saveToDisk();
-
-        greet(player, npc);
+        request(session, null);
     }
 
-    private void greet(ServerPlayer player, AINPCEntity npc) {
-        UUID pid = player.getUUID();
-        UUID nid = npc.getUUID();
-        SessionKey key = new SessionKey(pid, nid);
-        NPCSession session = sessions.get(key);
-        if (session == null) return;
+    private static boolean available(ServerPlayer player, AINPCEntity npc) {
+        return player.isAlive() && !player.hasDisconnected() && !player.isRemoved()
+            && npc.isAlive() && !npc.isRemoved() && !npc.isTrading() && !npc.isSleeping()
+            && player.level() == npc.level() && player.distanceToSqr(npc) <= MAX_DISTANCE * MAX_DISTANCE;
+    }
 
-        ServerLevel level = (ServerLevel) player.level();
-        var server = level.getServer();
+    private boolean valid(NPCSession session) {
+        var player = session.getPlayer();
+        if (sessions.get(player.getUUID()) != session) return false;
+        if (!session.expired() && available(player, session.getNpc())) return true;
+        close(session, true);
+        return false;
+    }
 
-        if (!session.beginResponse()) return;
-        CompletableFuture.runAsync(() -> {
-            var response = llm.chatStructured(buildMessages(session, "Hello!", true));
-            server.execute(() -> {
-                session.endResponse();
-                response.ifPresentOrElse(
-                    value -> handleResponse(session, value),
-                    () -> player.sendSystemMessage(Component.literal(
-                        "§c[" + npc.getNpcName() + " seems distracted...]")));
-            });
-        }).exceptionally(error -> {
-            server.execute(() -> {
-                session.endResponse();
-                player.sendSystemMessage(Component.literal(
-                    "§c[" + npc.getNpcName() + " could not respond right now...]"));
-            });
-            return null;
-        });
+    private void request(NPCSession session, String message) {
+        var player = session.getPlayer();
+        var npc = session.getNpc();
+        if (session.isResponseInFlight()) {
+            player.sendSystemMessage(Component.literal("§7[" + npc.getNpcName() + " is still thinking...]"));
+            return;
+        }
+        if (message != null) {
+            player.sendSystemMessage(Component.literal("§7[You to " + npc.getNpcName() + "] " + message));
+        }
+        var server = ((ServerLevel) player.level()).getServer();
+        var prompt = buildMessages(session, message == null ? "Hello!" : message, message == null);
+        var request = llm.chatAsync(prompt, true);
+        session.beginResponse(request);
+        request.whenComplete((response, error) -> server.execute(() -> {
+            // Validate before clearing/touching the request. A late reply must never renew a session.
+            if (!valid(session)) return;
+            session.endResponse();
+            if (error == null && response.isPresent()) {
+                handleResponse(session, response.get(), message);
+            } else {
+                handleResponseFailure(session, message,
+                    "§c[" + npc.getNpcName() + " could not respond right now...]");
+            }
+        }));
     }
 
     public void disengage(ServerPlayer player) {
-        closeSession(player, true);
+        var session = sessions.get(player.getUUID());
+        if (session != null && session.getPlayer() == player) close(session, true);
     }
 
-    /** Release a session during network teardown without writing to a closing connection. */
     public void disconnect(ServerPlayer player) {
-        closeSession(player, false);
+        var session = sessions.get(player.getUUID());
+        if (session != null && session.getPlayer() == player) close(session, false);
     }
 
-    private void closeSession(ServerPlayer player, boolean notify) {
-        UUID pid = player.getUUID();
-        UUID nid = activeNPCChat.remove(pid);
-        if (nid == null) return;
-        SessionKey key = new SessionKey(pid, nid);
-        NPCSession session = sessions.remove(key);
-        if (session != null) {
-            session.getNpc().setInConversation(false);
-            if (notify) {
-                player.sendSystemMessage(Component.literal(
-                    "§7[" + session.getNpc().getNpcName() + " nods goodbye]"));
-            }
+    public void unload(AINPCEntity npc) {
+        if (!npc.isInConversation()) return;
+        for (var session : List.copyOf(sessions.values())) {
+            if (session.getNpc() == npc) close(session, true);
+        }
+    }
+
+    private void close(NPCSession session, boolean notify) {
+        var player = session.getPlayer();
+        if (!sessions.remove(player.getUUID(), session)) return;
+        session.cancel();
+        session.getNpc().setInConversation(false);
+        if (notify && !player.hasDisconnected() && !player.isRemoved()) {
+            player.sendSystemMessage(Component.literal(
+                "§7[Conversation with " + session.getNpc().getNpcName() + " ended. Chat is public again.]"));
         }
     }
 
     public boolean isEngaged(ServerPlayer player) {
-        return activeNPCChat.containsKey(player.getUUID());
+        var session = sessions.get(player.getUUID());
+        return session != null && session.getPlayer() == player;
     }
 
-    /** Drop server-owned session references before a server instance is replaced. */
     public void clear() {
-        sessions.values().forEach(session -> session.getNpc().setInConversation(false));
-        sessions.clear();
-        activeNPCChat.clear();
+        for (var session : List.copyOf(sessions.values())) close(session, false);
     }
 
-    public boolean handleChat(ServerPlayer player, String message) {
-        UUID pid = player.getUUID();
-        UUID nid = activeNPCChat.get(pid);
-        if (nid == null) return false;
+    public void captureRoute(ServerPlayer player, PlayerChatMessage message) {
+        var session = sessions.get(player.getUUID());
+        if (session != null) privateRoutes.put(message.signedBody(), session.route);
+    }
 
-        SessionKey key = new SessionKey(pid, nid);
-        NPCSession session = sessions.get(key);
-        if (session == null) {
-            activeNPCChat.remove(pid);
-            return false;
-        }
+    public boolean handleChat(ServerPlayer player, PlayerChatMessage message) {
+        Object route = privateRoutes.get(message.signedBody());
+        if (route == null) return false;
+        var session = sessions.get(player.getUUID());
+        if (session == null || session.route != route) return true;
+        return handleChat(player, message.signedContent());
+    }
 
-        AINPCEntity npc = session.getNpc();
-        if (!npc.isAlive() || npc.distanceToSqr(player) > MAX_DISTANCE * MAX_DISTANCE) {
-            // A chat packet can arrive between server ticks, after the player
-            // has already left the interaction radius. Do not leave the
-            // villager's autonomous brain paused in that race.
-            npc.setInConversation(false);
-            sessions.remove(key);
-            activeNPCChat.remove(pid);
-            return false;
-        }
-
-        session.touch();
-        // Keep player-directed actions such as FOLLOW_PLAYER valid for the
-        // duration of an active conversation, not only its opening greeting.
-        npc.setLastPlayerInteracted(player);
-        ServerLevel level = (ServerLevel) player.level();
-        var server = level.getServer();
-
-        String normalized = message == null ? "" : message.strip().toLowerCase(Locale.ROOT);
+    boolean handleChat(ServerPlayer player, String message) {
+        NPCSession session = sessions.get(player.getUUID());
+        if (session == null) return false;
+        // Consume the last private packet even if the player just crossed a boundary.
+        if (session.getPlayer() != player || !valid(session)) return true;
+        String normalized = message.strip().toLowerCase(Locale.ROOT);
         if (normalized.equals("bye") || normalized.equals("goodbye")
             || normalized.equals("exit") || normalized.equals("leave")) {
             disengage(player);
-            return true;
+        } else {
+            request(session, message);
         }
-
-        if (!session.beginResponse()) {
-            player.sendSystemMessage(Component.literal(
-                "§7[" + npc.getNpcName() + " is still thinking...]"));
-            return true;
-        }
-
-        player.sendSystemMessage(Component.literal("§7[You to " + npc.getNpcName() + "] " + message));
-
-        CompletableFuture.runAsync(() -> {
-            var response = llm.chatStructured(buildMessages(session, message, false));
-            server.execute(() -> {
-                session.endResponse();
-                response.ifPresentOrElse(
-                    value -> handleResponse(session, value, message),
-                    () -> handleResponseFailure(session, message,
-                        "§c[" + npc.getNpcName() + " seems confused...]") );
-            });
-        }).exceptionally(error -> {
-            server.execute(() -> {
-                session.endResponse();
-                handleResponseFailure(session, message,
-                    "§c[" + npc.getNpcName() + " could not respond right now...]");
-            });
-            return null;
-        });
-
         return true;
-    }
-
-    private void handleResponse(NPCSession session, LLMResponse response) {
-        handleResponse(session, response, null);
     }
 
     private void handleResponse(NPCSession session, LLMResponse response, String playerMessage) {
         ServerPlayer player = session.getPlayer();
         AINPCEntity npc = session.getNpc();
-        if (sessions.get(new SessionKey(player.getUUID(), npc.getUUID())) != session
-            || !npc.isAlive() || !player.isAlive()) {
-            return;
-        }
         MinecraftServer server = ((ServerLevel) player.level()).getServer();
 
         player.sendSystemMessage(Component.literal(
@@ -239,7 +195,7 @@ public class ConversationManager {
 
         if (playerMessage != null && !playerMessage.isBlank()) {
             int day = (int) (server.overworld().getOverworldClockTime() / 24000);
-            npc.remember(day, "Conversation with " + player.getScoreboardName() + ": "
+            npc.remember(day, "Conversation with [" + player.getUUID() + "] " + player.getScoreboardName() + ": "
                 + summarize(playerMessage) + " -> " + summarize(response.dialogue()), 45);
         }
 
@@ -266,17 +222,13 @@ public class ConversationManager {
                                        String userFacingMessage) {
         ServerPlayer player = session.getPlayer();
         AINPCEntity npc = session.getNpc();
-        if (sessions.get(new SessionKey(player.getUUID(), npc.getUUID())) != session
-            || !npc.isAlive() || !player.isAlive()) {
-            return;
-        }
 
         player.sendSystemMessage(Component.literal(userFacingMessage));
         if (playerMessage == null || playerMessage.isBlank()) return;
 
         int day = (int) (((ServerLevel) npc.level()).getServer()
             .overworld().getOverworldClockTime() / 24000);
-        npc.remember(day, "Conversation with " + player.getScoreboardName()
+        npc.remember(day, "Conversation with [" + player.getUUID() + "] " + player.getScoreboardName()
             + " (no answer): " + summarize(playerMessage), 25);
         session.addTurn(playerMessage, "[no response]");
         updatePlayerRelationship(npc, player, 1);
@@ -285,8 +237,7 @@ public class ConversationManager {
     }
 
     private String summarize(String text) {
-        String compact = text == null ? "" : text.replaceAll("\\s+", " ").trim();
-        return compact.length() > 120 ? compact.substring(0, 120) + "…" : compact;
+        return AgentText.compact(text, 120);
     }
 
     private void updatePlayerRelationship(AINPCEntity npc, ServerPlayer player, int familiarityDelta) {
@@ -301,34 +252,7 @@ public class ConversationManager {
     }
 
     public void tick() {
-        long now = System.currentTimeMillis();
-        sessions.entrySet().removeIf(entry -> {
-            SessionKey key = entry.getKey();
-            NPCSession session = entry.getValue();
-            AINPCEntity npc = session.getNpc();
-            ServerPlayer player = session.getPlayer();
-
-            if (!npc.isAlive() || !player.isAlive()) {
-                npc.setInConversation(false);
-                activeNPCChat.remove(key.playerId(), key.npcId());
-                return true;
-            }
-            if (now - session.getLastActivity() > TIMEOUT_MS) {
-                npc.setInConversation(false);
-                player.sendSystemMessage(Component.literal(
-                    "§7[" + npc.getNpcName() + " wandered off]"));
-                activeNPCChat.remove(key.playerId(), key.npcId());
-                return true;
-            }
-            if (player.distanceToSqr(npc) > MAX_DISTANCE * MAX_DISTANCE) {
-                npc.setInConversation(false);
-                player.sendSystemMessage(Component.literal(
-                    "§7[" + npc.getNpcName() + " lost interest as you walked away]"));
-                activeNPCChat.remove(key.playerId(), key.npcId());
-                return true;
-            }
-            return false;
-        });
+        if (!sessions.isEmpty()) List.copyOf(sessions.values()).forEach(this::valid);
     }
 
     private List<Map<String, String>> buildMessages(NPCSession session,
@@ -366,11 +290,10 @@ public class ConversationManager {
             new PromptContext.Section("Current situation", context, 94),
             new PromptContext.Section("Needs", npc.getNeeds().formatForPrompt(), 90),
             new PromptContext.Section("Relationship with this player", relationship, 88),
-            new PromptContext.Section("Village", VillageCoordinator.snapshot(npc).formatForPrompt(), 84),
             new PromptContext.Section("Long-term goal", npc.getLongTermGoal(), 80),
             new PromptContext.Section("Conversation history", session.formatHistory(), 75),
             new PromptContext.Section("Memories", session.getMemory().formatForPrompt(
-                (int) (npc.level().getOverworldClockTime() / 24000)), 60)
+                (int) (npc.level().getOverworldClockTime() / 24000), player.getUUID()), 60)
         ));
 
         return List.of(

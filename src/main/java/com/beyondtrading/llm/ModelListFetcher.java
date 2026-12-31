@@ -1,119 +1,167 @@
 package com.beyondtrading.llm;
 
 import com.beyondtrading.BeyondTradingMod;
-import com.beyondtrading.config.ModConfig;
-import com.google.gson.Gson;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonObject;
+import com.beyondtrading.config.LLMConfig;
+import com.beyondtrading.llm.LLMTransport.Endpoint;
 import com.google.gson.JsonParser;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
+import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
-public class ModelListFetcher {
-    private static final Gson GSON = new Gson();
-    private static final HttpClient httpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(5))
-        .build();
+public final class ModelListFetcher {
+    private static final int PROBE_TIMEOUT_MS = 5_000;
+    private static final int MAX_CATALOG_BYTES = 1_048_576;
+    private static final List<Endpoint> FALLBACKS = List.of(
+        new Endpoint("http://localhost:1234/v1", "lm-studio"),
+        new Endpoint("http://localhost:8000/v1", "token-abc123")
+    );
 
-    private static final String[][] FALLBACKS = {
-        {"http://localhost:1234/v1", "lm-studio"},
-        {"http://localhost:8000/v1", "token-abc123"},
-    };
+    /** A completion must take its URL, bearer token and model choices from one publication. */
+    record Catalog(Endpoint configured, String preferred, Endpoint detected, List<String> models) {
+        static Catalog empty(Endpoint configured) {
+            return new Catalog(configured, null, null, List.of());
+        }
 
-    private static volatile List<String> cachedModels = List.of();
-    private static volatile String workingBaseUrl;
-    private static volatile String workingApiKey;
-    private static final AtomicLong lastRecoveryAttempt = new AtomicLong();
+        Endpoint endpoint() {
+            return detected == null ? configured : detected;
+        }
+    }
+
+    private final LLMTransport transport;
+    private final LongSupplier clock;
+    private volatile Catalog catalog = Catalog.empty(null);
+    private Endpoint probing;
+    private String probingModel;
+    private CompletableFuture<Catalog> pending;
+    private CompletableFuture<Void> refresh;
+    private long lastProbe;
+
+    ModelListFetcher(LLMTransport transport, LongSupplier clock) {
+        this.transport = transport;
+        this.clock = clock;
+    }
+
+    Catalog snapshot(LLMConfig config) {
+        Endpoint configured = Endpoint.configured(config);
+        Catalog current = catalog;
+        return configured.equals(current.configured()) && java.util.Objects.equals(config.model(), current.preferred())
+            ? current : Catalog.empty(configured);
+    }
+
+    private static Catalog current() {
+        var transport = LLMTransport.current();
+        return transport == null ? Catalog.empty(null) : transport.models.snapshot(transport.config.get());
+    }
 
     public static List<String> getCachedModels() {
-        return cachedModels;
+        return current().models();
     }
 
     public static String getWorkingBaseUrl() {
-        return workingBaseUrl;
+        Endpoint detected = current().detected();
+        return detected == null ? null : detected.baseUrl();
     }
 
     public static String getWorkingApiKey() {
-        return workingApiKey;
+        Endpoint detected = current().detected();
+        return detected == null ? null : detected.apiKey();
     }
 
-    /** Re-probe in the background, throttled so every villager does not probe at once. */
     public static void refreshInBackground() {
-        long now = System.currentTimeMillis();
-        long previous = lastRecoveryAttempt.get();
-        if (now - previous < 15_000 || !lastRecoveryAttempt.compareAndSet(previous, now)) return;
-        CompletableFuture.runAsync(ModelListFetcher::refresh);
+        var transport = LLMTransport.current();
+        if (transport != null) transport.models.request(true);
     }
 
-    private static String buildModelsUrl(String baseUrl) {
-        return baseUrl.replaceAll("/+$", "") + "/models";
+    public static CompletableFuture<Void> refreshAsync() {
+        var transport = LLMTransport.current();
+        return transport == null ? CompletableFuture.completedFuture(null) : transport.models.request(false);
     }
 
     public static void refresh() {
-        var config = ModConfig.get().llm;
+        refreshAsync().join();
+    }
 
-        List<String[]> candidates = new ArrayList<>();
-        candidates.add(new String[]{config.baseUrl(), config.apiKey()});
-        for (var fb : FALLBACKS) {
-            boolean dup = false;
-            for (var c : candidates) {
-                if (c[0].equals(fb[0])) { dup = true; break; }
+    /** Recovery belongs to the server that issued the failed call, even across restarts. */
+    void recover(Catalog failed) {
+        if (failed.equals(snapshot(transport.config.get()))) request(true);
+    }
+
+    private synchronized CompletableFuture<Void> request(boolean background) {
+        var config = transport.config.get();
+        Endpoint configured = Endpoint.configured(config);
+        long now = clock.getAsLong();
+        if (configured.equals(probing) && java.util.Objects.equals(config.model(), probingModel)) {
+            if (!refresh.isDone()) return refresh;
+            if (background && now - lastProbe < TimeUnit.SECONDS.toNanos(15)) {
+                return CompletableFuture.completedFuture(null);
             }
-            if (!dup) candidates.add(fb);
+        } else if (refresh != null) {
+            refresh.cancel(true);
         }
+        probing = configured;
+        probingModel = config.model();
+        lastProbe = now;
+        List<Endpoint> candidates = new ArrayList<>();
+        candidates.add(configured);
+        for (var endpoint : FALLBACKS) {
+            if (!endpoint.baseUrl().equals(configured.baseUrl())) candidates.add(endpoint);
+        }
+        int timeout = Math.min(config.timeoutMs(), candidates.size() * PROBE_TIMEOUT_MS);
+        // Reserve enough of the overall deadline to publish an earlier usable
+        // catalog even if another candidate stalls after returning headers.
+        int perEndpoint = Math.max(1, timeout / (candidates.size() + 1));
+        var work = transport.probe(timeout, Catalog.empty(configured),
+            call -> discover(call, configured, config.model(), candidates, perEndpoint));
+        pending = work;
+        refresh = work.thenAccept(next -> publish(work, next));
+        refresh.whenComplete((ignored, error) -> {
+            if (error != null) work.cancel(true);
+        });
+        return refresh;
+    }
 
+    private synchronized void publish(CompletableFuture<Catalog> work, Catalog next) {
+        var current = transport.config.get();
+        if (pending != work || !next.configured().equals(Endpoint.configured(current))
+            || !java.util.Objects.equals(probingModel, current.model())) return;
+        catalog = next;
+        if (next.detected() == null) {
+            BeyondTradingMod.LOGGER.warn("No local LLM endpoint with available models found");
+        } else {
+            BeyondTradingMod.LOGGER.info("Connected to {} — {} model(s) available",
+                next.detected().baseUrl(), next.models().size());
+        }
+    }
+
+    private Catalog discover(LLMTransport.Call call, Endpoint configured, String preferred,
+            List<Endpoint> candidates, int perEndpoint) throws InterruptedException {
+        Catalog fallback = Catalog.empty(configured);
         for (var endpoint : candidates) {
-            String baseUrl = endpoint[0].replaceAll("/+$", "");
-            String apiKey = endpoint[1];
-            String modelsUrl = buildModelsUrl(baseUrl);
-
             try {
-                URI uri = URI.create(modelsUrl);
-                HttpRequest request = HttpRequest.newBuilder()
-                    .uri(uri)
-                    .header("Authorization", "Bearer " + apiKey)
-                    .timeout(Duration.ofSeconds(5))
-                    .GET()
-                    .build();
-
-                HttpResponse<String> response = httpClient.send(request,
-                    HttpResponse.BodyHandlers.ofString());
-
+                var response = call.send(endpoint.request("/models").GET(), MAX_CATALOG_BYTES, perEndpoint);
                 if (response.statusCode() != 200) continue;
-
-                JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
-                JsonArray data = root.getAsJsonArray("data");
-                List<String> models = new ArrayList<>();
-                for (var elem : data) {
-                    models.add(elem.getAsJsonObject().get("id").getAsString());
+                var data = JsonParser.parseString(response.body()).getAsJsonObject().getAsJsonArray("data");
+                if (data == null) continue;
+                var models = new TreeSet<String>();
+                for (var item : data) {
+                    if (!item.isJsonObject()) continue;
+                    var id = item.getAsJsonObject().get("id");
+                    if (id != null && id.isJsonPrimitive() && id.getAsJsonPrimitive().isString()
+                        && !id.getAsString().isBlank()) models.add(id.getAsString());
                 }
-                Collections.sort(models);
-                cachedModels = List.copyOf(models);
-                workingBaseUrl = baseUrl;
-                workingApiKey = apiKey;
-                BeyondTradingMod.LOGGER.info("Connected to {} — {} model(s) available", baseUrl, models.size());
-                return;
-            } catch (Exception e) {
-                BeyondTradingMod.LOGGER.debug("No LLM at {}: {}", modelsUrl, e.getMessage());
+                if (models.isEmpty()) continue;
+                var candidate = new Catalog(configured, preferred, endpoint, List.copyOf(models));
+                if (preferred == null || preferred.isBlank() || models.contains(preferred)) return candidate;
+                if (fallback.detected() == null) fallback = candidate;
+            } catch (IOException | RuntimeException e) {
+                BeyondTradingMod.LOGGER.debug("Local model probe failed", e);
             }
         }
-
-        // Do not retain a dead endpoint indefinitely. The next request can
-        // then fall back to the configured backend while the next throttled
-        // probe searches for a recovered local server.
-        workingBaseUrl = null;
-        workingApiKey = null;
-        cachedModels = List.of();
-        BeyondTradingMod.LOGGER.warn("No LLM endpoint found — tried {} and ports 1234, 8000",
-            config.baseUrl());
+        return fallback;
     }
 }

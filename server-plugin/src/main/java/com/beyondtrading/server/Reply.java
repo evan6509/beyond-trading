@@ -3,12 +3,15 @@ package com.beyondtrading.server;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.util.Locale;
+import java.util.regex.Pattern;
 import org.bukkit.EntityEffect;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Villager;
 
 /** A small subset of the Fabric structured reply protocol. No free-form goals or commands. */
 record Reply(String dialogue, Action action, Goal goal) {
+    private static final Pattern REASONING_TAG = Pattern.compile("(?i)<\\s*(/?)\\s*(think|analysis)\\b(\\s*>)?");
+
     enum Goal { MAKE_FRIENDS, SHARE_KNOWLEDGE, LEARN_NEWS }
 
     enum Action {
@@ -54,7 +57,18 @@ record Reply(String dialogue, Action action, Goal goal) {
 
     static Reply parse(String content) {
         // Only the final object may drive behavior. Reject unfinished reasoning and prose.
-        String text = content.strip().replaceFirst("(?is)^<(think|analysis)>.*?</\\1>\\s*", "");
+        String text = content.strip();
+        var tags = REASONING_TAG.matcher(text);
+        if (tags.find()) {
+            String name = tags.group(2);
+            if (tags.start() != 0 || !tags.group(1).isEmpty() || tags.group(3) == null
+                    || !tags.find() || tags.group(1).isEmpty() || tags.group(3) == null
+                    || !tags.group(2).equalsIgnoreCase(name)) {
+                throw new IllegalArgumentException("Malformed reasoning");
+            }
+            text = text.substring(tags.end()).strip();
+            if (tags.find()) throw new IllegalArgumentException("Unexpected reasoning");
+        }
         if (text.startsWith("```") && text.endsWith("```") && text.contains("\n")) {
             text = text.substring(text.indexOf('\n') + 1, text.length() - 3).strip();
         }

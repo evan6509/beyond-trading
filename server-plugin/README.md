@@ -38,7 +38,7 @@ Use an instruction model that returns a JSON object in the assistant's content, 
 {"dialogue":"I planted carrots this morning.","action":"WAVE","goal":"MAKE_FRIENDS"}
 ```
 
-Only `dialogue` is required. Output is limited to 512 generated tokens, 64 KiB per HTTP response and 320 displayed characters. Discovery has a three-second timeout per candidate and completion has 30 seconds. Two background workers accept at most one outstanding request per player with no waiting queue. Failed requests leave villager memory unchanged.
+Only `dialogue` is required. Output is limited to 512 generated tokens, 64 KiB per HTTP response and 320 displayed characters. Discovery allows three seconds per candidate and completion allows 30 seconds. Both deadlines include receiving the full response body. Automatic refresh searches both local backends for the selected model before offering an alternative catalog. Two background workers accept at most one outstanding request per player with no waiting queue. Failed requests leave villager memory unchanged.
 
 ## Commands and permissions
 
@@ -81,7 +81,7 @@ Tested with Temurin 25.0.3+9 and Gradle 9.6.1. Each test JVM uses the packaged J
 
 | API | Minecraft 26.2 | Minecraft 26.3 |
 | --- | --- | --- |
-| Spigot | `26.2-R0.1-SNAPSHOT` | `26.3-R0.1-SNAPSHOT` |
+| Spigot | `26.2-R0.1-20260915.151451-13` | `26.3-R0.1-20261208.093510-12` |
 | Paper | `26.2.build.135-stable` | `26.3.build.278-stable` |
 | Purpur | `26.2.build.2633-stable` | `26.3.build.2662-stable` |
 | Folia | `26.2.build.7-beta` | `26.3.build.31-stable` |
@@ -93,4 +93,4 @@ Spigot snapshot JAR SHA-256 values, in version order
 
 Tests cover descriptor and bytecode linkage, opt-in and trading, HTTP requests to synthetic loopback mocks, privacy and memory bounds, invalid output, stale results, and both Spigot loader lifecycles. Folia tests compile the matching development bundle's entity scheduler against test-only entity and tick-thread fixtures to exercise migration, retirement and rejection. No game server, real world, live model or player data was used. Live gameplay, rendering, disk saves by a running server and real model quality remain unverified.
 
-This port omits Fabric entity replacement and Markdown import, automatic greetings, public chat interception, trade tracking, autonomous schedules, village coordination, needs, pathfinding, profession work, reasoning controls and the full Fabric command syntax. The plugin only requests decisions during explicit interactions.
+This port omits Fabric villager mixins and Markdown import, automatic greetings, public chat interception, trade tracking, autonomous schedules, village coordination, needs, pathfinding, profession work, reasoning controls and the full Fabric command syntax. The plugin only requests decisions during explicit interactions.

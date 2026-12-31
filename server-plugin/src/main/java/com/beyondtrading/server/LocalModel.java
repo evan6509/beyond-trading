@@ -14,6 +14,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.net.http.HttpTimeoutException;
 
 /** OpenAI-compatible transport. Only workers call discovery or completion. */
 final class LocalModel implements AutoCloseable {
@@ -23,6 +27,9 @@ final class LocalModel implements AutoCloseable {
     private static final Gson GSON = new Gson();
     private final List<Endpoint> endpoints;
     private final HttpClient http;
+    private final Duration discoveryTimeout;
+    private final Duration completionTimeout;
+    private final Object discoveryLock = new Object();
     private volatile Catalog catalog;
     private volatile String selected;
 
@@ -42,6 +49,12 @@ final class LocalModel implements AutoCloseable {
     }
 
     LocalModel(List<Endpoint> endpoints, String selected) {
+        this(endpoints, selected, Duration.ofSeconds(3), Duration.ofSeconds(30));
+    }
+
+    LocalModel(List<Endpoint> endpoints, String selected, Duration discoveryTimeout, Duration completionTimeout) {
+        this.discoveryTimeout = discoveryTimeout;
+        this.completionTimeout = completionTimeout;
         this.endpoints = List.copyOf(endpoints);
         this.selected = selected;
         http = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY)
@@ -51,20 +64,38 @@ final class LocalModel implements AutoCloseable {
 
     private JsonObject request(Endpoint endpoint, String body) throws IOException, InterruptedException {
         String path = body == null ? "models" : "chat/completions";
+        Duration timeout = body == null ? discoveryTimeout : completionTimeout;
         var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + endpoint.port + "/v1/" + path))
-                .timeout(Duration.ofSeconds(body == null ? 3 : 30))
+                .timeout(timeout)
                 .header("Authorization", "Bearer " + endpoint.token);
         if (body != null) builder.header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body));
-        var response = http.send(builder.build(),
+        var pending = http.sendAsync(builder.build(),
                 BodyHandlers.limiting(BodyHandlers.ofString(StandardCharsets.UTF_8), 65536));
-        if (response.statusCode() != 200) throw new IOException("Local request failed");
-        return JsonParser.parseString(response.body()).getAsJsonObject();
+        // Java 25 cancels the request timer at headers. Bound the body read too.
+        try {
+            var response = pending.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            if (response.statusCode() != 200) throw new IOException("Local request failed");
+            return JsonParser.parseString(response.body()).getAsJsonObject();
+        } catch (TimeoutException timeoutError) {
+            throw new HttpTimeoutException("Local response timed out");
+        } catch (ExecutionException error) {
+            throw new IOException("Local request failed", error.getCause());
+        } finally {
+            if (!pending.isDone()) pending.cancel(true);
+        }
     }
 
-    synchronized Catalog discover(boolean refresh) throws IOException, InterruptedException {
-        if (!refresh && catalog != null) return catalog;
-        catalog = null;
+    Catalog discover(boolean refresh) throws IOException, InterruptedException {
+        synchronized (discoveryLock) {
+            var cached = catalog;
+            if (!refresh && cached != null && (selected.isEmpty() || cached.ids.contains(selected))) return cached;
+            return probe(refresh);
+        }
+    }
+
+    private Catalog probe(boolean refresh) throws IOException, InterruptedException {
+        Catalog available = null;
         for (Endpoint endpoint : endpoints) {
             try {
                 var ids = new ArrayList<String>();
@@ -73,15 +104,30 @@ final class LocalModel implements AutoCloseable {
                     if (id.matches("[a-zA-Z0-9._:/+@-]{1,160}")) ids.add(id);
                     if (ids.size() == 64) break;
                 }
-                if (!ids.isEmpty() && (refresh || selected.isEmpty() || ids.contains(selected))) {
-                    catalog = new Catalog(endpoint, List.copyOf(ids));
-                    return catalog;
+                if (ids.isEmpty()) continue;
+                var candidate = new Catalog(endpoint, List.copyOf(ids));
+                if (available == null) available = candidate;
+                synchronized (this) {
+                    if (selected.isEmpty() || ids.contains(selected)) {
+                        catalog = candidate;
+                        return candidate;
+                    }
                 }
             } catch (IOException | RuntimeException unavailable) {
                 // Probe only the configured loopback candidates. Never forward a failed POST.
             }
         }
-        throw new IOException("No matching local model");
+        // If the selected model really disappeared, still let an admin pick a replacement.
+        synchronized (this) {
+            if (refresh && available != null) {
+                catalog = available;
+                return available;
+            }
+            // A failed completion must not invalidate the list an administrator just
+            // received from /model refresh. Only an explicit refresh replaces that list.
+            if (refresh) catalog = null;
+            throw new IOException("No matching local model");
+        }
     }
 
     String status() {
@@ -90,7 +136,7 @@ final class LocalModel implements AutoCloseable {
         return current == null ? "automatic (not discovered yet)" : current.ids.getFirst();
     }
 
-    boolean select(String id) {
+    synchronized boolean select(String id) {
         var current = catalog;
         if (current == null || !current.ids.contains(id)) return false;
         selected = id;

@@ -18,8 +18,8 @@ repositories {
 }
 
 def platforms = [
-    Spigot262: 'org.spigotmc:spigot-api:26.2-R0.1-SNAPSHOT',
-    Spigot263: 'org.spigotmc:spigot-api:26.3-R0.1-SNAPSHOT',
+    Spigot262: 'org.spigotmc:spigot-api:26.2-R0.1-20260915.151451-13',
+    Spigot263: 'org.spigotmc:spigot-api:26.3-R0.1-20261208.093510-12',
     Paper262: 'io.papermc.paper:paper-api:26.2.build.135-stable',
     Paper263: 'io.papermc.paper:paper-api:26.3.build.278-stable',
     Purpur262: 'org.purpurmc.purpur:purpur-api:26.2.build.2633-stable',

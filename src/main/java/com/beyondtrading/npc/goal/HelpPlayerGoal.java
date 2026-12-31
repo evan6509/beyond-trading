@@ -2,6 +2,7 @@ package com.beyondtrading.npc.goal;
 
 import com.beyondtrading.entity.AINPCEntity;
 import com.beyondtrading.npc.data.Relationship;
+import com.beyondtrading.npc.schedule.InventoryPlan;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.entity.player.Player;
@@ -30,36 +31,34 @@ public class HelpPlayerGoal extends NPCGoal {
 
     @Override
     public void tick(AINPCEntity npc) {
-        if (target != null && target.isAlive()) {
+        if (target instanceof ServerPlayer player && player.isAlive() && !player.isRemoved()
+            && !player.hasDisconnected() && player.level() == npc.level()) {
             if (npc.distanceToSqr(target) > 4.0) {
                 npc.getNavigation().moveTo(target, 0.6);
             } else {
                 npc.lookAt(target, 30.0F, 30.0F);
                 if (!helpAnnounced) {
                     String outcome = "stood by " + target.getName().getString();
-                    if (target instanceof ServerPlayer player) {
-                        boolean needsFood = player.getFoodData().getFoodLevel() < 18
-                            || player.getHealth() < player.getMaxHealth() * 0.75F;
-                        ItemStack aid = needsFood ? takeFood(npc) : ItemStack.EMPTY;
-                        if (!aid.isEmpty()) {
-                            if (!player.getInventory().add(aid)) player.drop(aid, false);
-                            outcome = "gave " + aid.getHoverName().getString()
-                                + " to " + player.getScoreboardName();
-                            player.sendSystemMessage(net.minecraft.network.chat.Component.literal(
-                                "§e[" + npc.getNpcName() + " gave you "
-                                    + aid.getHoverName().getString() + "]"));
-                        } else if (nearbyHostiles(player)) {
-                            npc.setFollowTarget(player);
-                            outcome = "escorted " + player.getScoreboardName()
-                                + " while danger was nearby";
-                            player.sendSystemMessage(net.minecraft.network.chat.Component.literal(
-                                "§e[" + npc.getNpcName() + " is staying with you while it is dangerous]")
-                            );
-                        } else {
-                            player.sendSystemMessage(net.minecraft.network.chat.Component.literal(
-                                "§e[" + npc.getNpcName() + " is here to help]")
-                            );
-                        }
+                    boolean needsFood = player.getFoodData().getFoodLevel() < 18
+                        || player.getHealth() < player.getMaxHealth() * 0.75F;
+                    ItemStack aid = needsFood ? giveFood(npc, player) : ItemStack.EMPTY;
+                    if (!aid.isEmpty()) {
+                        outcome = "gave " + aid.getHoverName().getString()
+                            + " to " + player.getScoreboardName();
+                        player.sendSystemMessage(net.minecraft.network.chat.Component.literal(
+                            "§e[" + npc.getNpcName() + " gave you "
+                                + aid.getHoverName().getString() + "]"));
+                    } else if (nearbyHostiles(player)) {
+                        npc.setFollowTarget(player);
+                        outcome = "escorted " + player.getScoreboardName()
+                            + " while danger was nearby";
+                        player.sendSystemMessage(net.minecraft.network.chat.Component.literal(
+                            "§e[" + npc.getNpcName() + " is staying with you while it is dangerous]")
+                        );
+                    } else {
+                        player.sendSystemMessage(net.minecraft.network.chat.Component.literal(
+                            "§e[" + npc.getNpcName() + " is here to help]")
+                        );
                     }
                     int day = (int) (npc.level().getOverworldClockTime() / 24000);
                     npc.remember(day, "Helped " + target.getName().getString()
@@ -77,7 +76,8 @@ public class HelpPlayerGoal extends NPCGoal {
             }
             ticksRemaining--;
         } else {
-            ticksRemaining -= 10;
+            ticksRemaining = 0;
+            npc.clearFollowTarget();
         }
     }
 
@@ -92,11 +92,14 @@ public class HelpPlayerGoal extends NPCGoal {
         super.interrupt(npc);
     }
 
-    private ItemStack takeFood(AINPCEntity npc) {
-        for (var item : java.util.List.of(
-            Items.BREAD, Items.CARROT, Items.POTATO, Items.BEETROOT)) {
-            ItemStack food = npc.getInventory().removeItemType(item, 1);
-            if (!food.isEmpty()) return food;
+    private ItemStack giveFood(AINPCEntity npc, ServerPlayer player) {
+        var inventory = npc.getInventory();
+        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+            ItemStack stack = inventory.getItem(slot);
+            if (!stack.is(Items.BREAD) && !stack.is(Items.CARROT)
+                && !stack.is(Items.POTATO) && !stack.is(Items.BEETROOT)) continue;
+            ItemStack moved = InventoryPlan.move(inventory, slot, player.getInventory(), 1);
+            if (!moved.isEmpty()) return moved;
         }
         return ItemStack.EMPTY;
     }

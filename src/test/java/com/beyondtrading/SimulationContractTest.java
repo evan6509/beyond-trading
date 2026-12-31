@@ -251,4 +251,63 @@ class SimulationContractTest {
         assertTrue(compact.get(0).get("content").length() <= 80);
     }
 
+
+    @Test
+    void unfinishedReasoningAndInvalidFencesNeverYieldAnAction() {
+        String action = "{\"action\":\"GO_TO_WORK\",\"dialogue\":\"private\"}";
+        for (String raw : java.util.List.of("<think>" + action, "<ANALYSIS>" + action,
+                "<think><think></think>" + action, "<think>" + action + "</analysis>",
+                "</think>" + action, "<analysis " + action, "```",
+                "```json\n" + action)) {
+            var answer = LLMResponseParser.parse(raw);
+            assertFalse(answer.hasAction(), raw);
+            assertFalse(answer.dialogue().contains("private"));
+        }
+    }
+
+    @Test
+    void latestEventsSurviveMeetingsAndConversationTextIsPrivateAcrossReloads() {
+        UUID npc = UUID.randomUUID();
+        UUID speaker = UUID.randomUUID();
+        NPCMemory memory = new NPCMemory(npc, temporaryDirectory);
+        for (int i = 0; i < 20; i++) memory.remember(3, "Met " + i, 80);
+        memory.remember(3, "Completed a vanilla trade", 35);
+        memory.remember(3, "Conversation with legacy: unavailable", 45);
+        memory.remember(3, "Conversation with [" + speaker + "] Player: private", 45);
+        memory.flush();
+        var reloaded = new NPCMemory(npc, temporaryDirectory);
+        assertEquals(20, reloaded.getEntries().size());
+        assertTrue(reloaded.formatForPrompt(3).contains("vanilla trade"));
+        assertFalse(reloaded.formatForPrompt(3).contains("Conversation"));
+        assertFalse(reloaded.formatForPrompt(3, UUID.randomUUID()).contains("private"));
+        assertTrue(reloaded.formatForPrompt(3, speaker).contains("private"));
+        assertFalse(reloaded.formatForPrompt(3, speaker).contains("unavailable"));
+    }
+
+    @Test
+    void malformedMemoryFilesSurviveLaterWrites() throws Exception {
+        var npc = UUID.randomUUID();
+        Path path = temporaryDirectory.resolve("beyondtrading/memories/" + npc + ".md");
+        Files.createDirectories(path.getParent());
+        String truncated = "# Memories\n\n### Day 1 — Event\nImportance: 3/100\n\n### Day 2 — incomplete";
+        Files.writeString(path, truncated);
+        NPCMemory memory = new NPCMemory(npc, temporaryDirectory);
+        memory.remember(4, "New event", 25);
+        memory.flush();
+        assertEquals(truncated, Files.readString(path));
+    }
+
+    @Test
+    void unicodeLineBreaksAndEmojiAtTheClippingBoundaryRoundTrip() {
+        var npc = UUID.randomUUID();
+        var memory = new NPCMemory(npc, temporaryDirectory);
+        memory.remember(1, "first\u2028second\u2029third", 40);
+        memory.remember(2, "x".repeat(238) + "😀end", 45);
+        memory.remember(3, "x".repeat(239) + "😀end", 45);
+        memory.flush();
+        var loaded = new NPCMemory(npc, temporaryDirectory);
+        assertEquals(memory.getEntries(), loaded.getEntries());
+        assertEquals("first second third", loaded.getEntries().getFirst().event());
+        assertEquals(3, loaded.getEntries().size());
+    }
 }

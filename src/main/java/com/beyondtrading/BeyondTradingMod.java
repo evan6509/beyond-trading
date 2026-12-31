@@ -13,6 +13,7 @@ import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.network.chat.ChatType;
@@ -32,48 +33,56 @@ public class BeyondTradingMod implements ModInitializer {
     public void onInitialize() {
         ModConfig.get();
         ModEntities.register();
-        ModelListFetcher.refresh();
+        ServerEntityEvents.ENTITY_LOAD.register((entity, level) -> {
+            if (entity instanceof AINPCEntity npc) VillagerConversionManager.loaded(npc, level);
+        });
+        ServerEntityEvents.ENTITY_UNLOAD.register((entity, level) -> {
+            if (entity instanceof AINPCEntity npc) npc.stopTrackingAgent();
+        });
 
         CommandRegistrationCallback.EVENT.register((dispatcher, context, environment) ->
             NPCCommand.register(dispatcher));
 
         ServerMessageEvents.ALLOW_CHAT_MESSAGE.register(this::onAllowChat);
-        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
-            ConversationManager.get().disconnect(handler.getPlayer()));
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            var player = handler.getPlayer();
+            ConversationManager.get().disconnect(player);
+            NPCCommand.disconnect(player);
+            NPCScheduler.get().forgetPlayer(player);
+        });
 
         ServerTickEvents.START_SERVER_TICK.register(server -> {
-            VillagerConversionManager.tick(server);
             ConversationManager.get().tick();
-            NPCScheduler.get().tick();
         });
 
         ServerLifecycleEvents.SERVER_STOPPING.register(this::onServerStopping);
-        ServerLifecycleEvents.SERVER_STARTED.register(server -> LLMInterface.resetShutdownState());
+        ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+            LLMInterface.resetShutdownState();
+            ModelListFetcher.refreshInBackground();
+        });
 
         LOGGER.info("Beyond Trading initialized");
     }
 
     private boolean onAllowChat(PlayerChatMessage message, ServerPlayer player, ChatType.Bound bound) {
-        if (ConversationManager.get().isEngaged(player)) {
-            return !ConversationManager.get().handleChat(player, message.signedContent());
-        }
-        return true;
+        return !ConversationManager.get().handleChat(player, message);
     }
 
     private void onServerStopping(MinecraftServer server) {
+        ConversationManager.get().clear();
+        NPCCommand.clear();
+        NPCScheduler.get().clear();
         LLMInterface.beginShutdown();
         LOGGER.info("Saving all NPC data...");
         int count = 0;
         for (ServerLevel level : server.getAllLevels()) {
             for (Entity entity : level.getAllEntities()) {
                 if (entity instanceof AINPCEntity npc) {
-                    npc.saveToDisk();
+                    npc.stopTrackingAgent();
                     count++;
                 }
             }
         }
         LOGGER.info("Saved {} NPC(s)", count);
-        ConversationManager.get().clear();
-        NPCScheduler.get().clear();
     }
 }
